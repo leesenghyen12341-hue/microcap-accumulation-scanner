@@ -2,199 +2,440 @@
 import pandas as pd
 import numpy as np
 
+VERSION = "33.0"
+TZ = "America/New_York"
 
 def prespike(g):
     if g is None or g.empty:
         return None
 
-    g = g.sort_index().dropna(
-        subset=["Open", "High", "Low", "Close", "Volume"]
-    )
+    g = g.copy()
 
-    last = g.index[-1]
-    now = pd.Timestamp.now(tz="America/New_York")
-
-    def session(t):
-        m = t.hour * 60 + t.minute
-        if 240 <= m < 570:
-            return "PRE"
-        if 570 <= m < 960:
-            return "REG"
-        if 960 <= m < 1200:
-            return "POST"
-        return "CLOSED"
-
-    d = g[
-        (g.index.date == last.date()) &
-        (g.index.map(session) == session(last))
-    ].tail(60)
-
-    if len(d) < 25:
-        return None
-
-    c, h, l, v, o = [
-        d[k] for k in
-        ["Close", "High", "Low", "Volume", "Open"]
+    required = [
+        "Open", "High", "Low", "Close", "Volume"
     ]
 
-    price = float(c.iloc[-1])
-    if price <= 0 or v.sum() <= 0:
+    if not all(k in g.columns for k in required):
         return None
 
-    age = (now - last).total_seconds() / 60
+    if not isinstance(g.index, pd.DatetimeIndex):
+        return None
+
+    if g.index.tz is None:
+        return None
+
+    g = g.tz_convert(TZ).sort_index()
+    g = g[~g.index.duplicated(keep="last")]
+
+    for k in required:
+        g[k] = pd.to_numeric(g[k], errors="coerce")
+
+    g = g.replace([np.inf, -np.inf], np.nan)
+    g = g.dropna(subset=required)
+
+    g = g[
+        (g.Close > 0)
+        & (g.Open > 0)
+        & (g.High >= g.Low)
+        & (g.Low > 0)
+        & (g.Volume >= 0)
+    ]
+
+    now = pd.Timestamp.now(tz=TZ)
+
+    g = g[
+        g.index + pd.Timedelta(minutes=5) <= now
+    ]
+
+    if g.empty:
+        return None
+
+    t = g.index[-1]
+    p = float(g.Close.iloc[-1])
+    age = (now-t).total_seconds()/60
 
     fresh = bool(
-        5 <= age <= 15
-        and last.date() == now.date()
-        and session(last) == session(now)
-        and session(now) != "CLOSED"
-        and now.weekday() < 5
-        and v.iloc[-1] > 0
+        t.date() == now.date()
+        and 5 <= age <= 15
+        and g.Volume.iloc[-1] > 0
     )
 
-    delta = c.diff()
-    obv = (np.sign(delta).fillna(0) * v).cumsum()
+    result = {
+        "version": VERSION,
+        "score": 0,
+        "ready": False,
+        "fresh": fresh,
+        "price": p,
+        "time": str(t),
+        "resistance": None,
+        "stop": None,
+        "target": None,
+        "reasons": [],
+        "bars": int(len(g)),
+        "age_minutes": round(age, 1),
+        "vwap": None,
+        "rvol": None,
+        "cmf": None,
+        "obv": None,
+        "session_bars": 0,
+        "regular_bars": 0
+    }
 
-    ret30 = float(c.iloc[-1] / c.iloc[-7] - 1)
+    if not fresh:
+        result["reasons"].append(
+            "최신 시세 검증 실패"
+        )
+        return result
+
+    # 당일 데이터와 과거 분석 데이터를 분리
+    today = g[g.index.date == t.date()]
+
+    regular = today.between_time(
+        "09:30", "16:00", inclusive="left"
+    )
+
+    is_regular = (
+        570 <= t.hour*60+t.minute < 960
+    )
+
+    session = regular if is_regular else today
+
+    result["session_bars"] = int(len(session))
+    result["regular_bars"] = int(len(regular))
+
+    # VWAP은 당일 해당 세션에서만 계산
+    vwap = None
+
+    if len(session) and session.Volume.sum() > 0:
+        typical = (
+            session.High
+            + session.Low
+            + session.Close
+        )/3
+
+        vwap = float(
+            (typical*session.Volume).sum()
+            /session.Volume.sum()
+        )
+
+        result["vwap"] = round(vwap, 6)
+
+    # 지표는 이전 거래일 봉도 활용
+    if len(g) < 25:
+        result["reasons"].append(
+            f"전체 분석 봉 부족: {len(g)}/25"
+        )
+        return result
+
+    w = g.tail(80)
+
+    c = w.Close
+    o = w.Open
+    h = w.High
+    l = w.Low
+    v = w.Volume
+
+    score = 0
+    reasons = []
+
+    def add(condition, points, label):
+        nonlocal score
+
+        if bool(condition):
+            score += points
+            reasons.append(
+                f"{label} +{points}점"
+            )
+
+    # 1. OBV 매집
+    obv = (
+        np.sign(c.diff()).fillna(0)*v
+    ).cumsum()
+
+    obv_up = bool(
+        obv.iloc[-1] > obv.iloc[-6]
+    )
+
+    result["obv"] = round(
+        float(obv.iloc[-1]), 2
+    )
+
+    add(obv_up, 15, "OBV 상승")
+
+    # 2. 가격과 OBV 괴리
+    price_change = (
+        c.iloc[-1]/c.iloc[-6]-1
+    )
 
     divergence = bool(
-        obv.iloc[-1] > obv.iloc[-7]
-        and abs(ret30) <= .03
+        obv_up and abs(price_change) <= .025
     )
 
-    mf = ((2*c-h-l) / (h-l).replace(0, np.nan))
-    vol20 = v.tail(20).sum()
-
-    if vol20 <= 0:
-        return None
-
-    cmf = float(
-        (mf.fillna(0)*v).tail(20).sum() / vol20
+    add(
+        divergence,
+        10,
+        "가격 정체 중 OBV 상승"
     )
 
-    baseline = g[
-        (g.index.date < last.date()) &
-        (g.index.time == last.time())
-    ].Volume
+    # 3. 체이킨 머니 플로우
+    spread = (h-l).replace(0, np.nan)
 
-    rv = (
-        float(v.iloc[-1] / baseline.mean())
-        if len(baseline) >= 2 and baseline.mean() > 0
-        else None
+    mf = (
+        (2*c-h-l)/spread
+    ).fillna(0)*v
+
+    vol20 = float(v.tail(20).sum())
+
+    cmf = (
+        float(mf.tail(20).sum()/vol20)
+        if vol20 > 0 else 0.
     )
 
-    full = g[
-        (g.index.date == last.date()) &
-        (g.index.map(session) == session(last))
-    ]
+    result["cmf"] = round(cmf, 4)
 
-    vwap = float(
-        (((full.High + full.Low + full.Close)/3)
-         * full.Volume).sum() / full.Volume.sum()
+    add(cmf > .05, 15, "CMF 자금 유입")
+
+    # 4. 상승·하락 거래량 비교
+    delta = c.diff()
+    up = v[delta > 0].tail(10)
+    down = v[delta < 0].tail(10)
+
+    asymmetry = bool(
+        len(up) >= 3
+        and len(down) >= 3
+        and up.mean() > down.mean()*1.3
     )
 
-    ma = c.rolling(20).mean()
-    width = 4*c.rolling(20).std() / ma
-
-    old_width = width.iloc[-6:-1].median()
-
-    squeeze = bool(
-        pd.notna(old_width)
-        and width.iloc[-1] <= old_width*.85
+    add(
+        asymmetry,
+        10,
+        "상승 거래량 우세"
     )
 
-    up = float(v.where(delta > 0, 0).tail(10).sum())
-    down = float(v.where(delta < 0, 0).tail(10).sum())
+    # 5. VWAP 지지
+    vwap_ok = bool(
+        vwap is not None and p >= vwap
+    )
 
-    resistance = float(h.iloc[-13:-1].max())
+    add(vwap_ok, 10, "VWAP 상회")
 
-    near = bool(
-        resistance*.98 <= price <= resistance*1.02
+    # 6. 거래량 압축
+    recent_vol = float(
+        v.iloc[-6:-1].mean()
+    )
+
+    prior_vol = float(
+        v.iloc[-21:-6].mean()
+    )
+
+    compressed = bool(
+        prior_vol > 0
+        and recent_vol < prior_vol*.75
+    )
+
+    add(
+        compressed,
+        10,
+        "돌파 전 거래량 압축"
+    )
+
+    # 7. 상대 거래량
+    baseline = float(
+        v.iloc[-21:-1].mean()
+    )
+
+    rvol = (
+        float(v.iloc[-1]/baseline)
+        if baseline > 0 else 0.
+    )
+
+    result["rvol"] = round(rvol, 3)
+
+    add(rvol >= 1.5, 10, "거래량 증가")
+
+    # 8. 박스권 돌파
+    resistance = float(
+        h.iloc[-21:-1].max()
+    )
+
+    support = float(
+        l.iloc[-11:-1].min()
     )
 
     breakout = bool(
-        resistance < price <= resistance*1.02
-        and rv is not None and rv >= 2
+        resistance > 0
+        and p > resistance
+        and c.iloc[-1] > o.iloc[-1]
     )
 
-    gain = delta.clip(lower=0).tail(14).mean()
-    loss = (-delta.clip(upper=0)).tail(14).mean()
-
-    rsi = (
-        100 - 100/(1+gain/loss)
-        if loss > 0
-        else 100 if gain > 0 else 50
+    near_breakout = bool(
+        resistance > 0
+        and resistance*.985 <= p <= resistance
     )
 
-    wick = float(
-        (h.iloc[-1]-max(o.iloc[-1], price))
-        / max(h.iloc[-1]-l.iloc[-1], 1e-9)
+    add(
+        breakout or near_breakout,
+        10,
+        "박스권 돌파 또는 접근"
     )
 
-    rules = [
-        (divergence, 20, "OBV 매집 괴리"),
-        (cmf > .10, 15, "CMF 자금 유입"),
-        (rv is not None and rv >= 2, 15, "거래량 증가"),
-        (price > vwap, 15, "VWAP 상회"),
-        (squeeze, 10, "변동성 수축"),
-        (up > down*1.5 and up > 0, 10, "상승 거래량 우세"),
-        (near, 10, "저항선 접근"),
-        (45 <= rsi <= 70, 5, "RSI 적정")
-    ]
+    # 9. 종가 위치
+    last_range = float(
+        h.iloc[-1]-l.iloc[-1]
+    )
 
-    score = sum(w for ok, w, _ in rules if ok)
+    close_strength = (
+        float((p-l.iloc[-1])/last_range)
+        if last_range > 0 else 0.
+    )
 
-    hot = bool(
-        ret30 > .08 or price > resistance*1.02
+    add(
+        close_strength >= .7,
+        10,
+        "봉 상단에서 종가 형성"
+    )
+
+    # 과열 및 물량 분산 의심
+    upper_wick = (
+        float(
+            (h.iloc[-1]-max(
+                o.iloc[-1], c.iloc[-1]
+            ))/last_range
+        )
+        if last_range > 0 else 0.
     )
 
     distribution = bool(
-        cmf < -.10
-        or (wick > .5 and rv is not None and rv >= 2)
+        upper_wick > .45
+        and rvol >= 2
     )
 
-    if hot:
-        score -= 30
+    overheated = bool(
+        price_change > .12
+        or (
+            vwap is not None
+            and p > vwap*1.10
+        )
+    )
 
     if distribution:
-        score -= 30
+        score -= 25
+        reasons.append(
+            "긴 윗꼬리·대량거래 분산 의심 -25점"
+        )
+
+    if overheated:
+        score -= 20
+        reasons.append(
+            "단기 과열 -20점"
+        )
 
     score = int(max(0, min(100, score)))
 
-    acceleration = {}
-    for n in (1, 3, 6):
-        acceleration[str(n*5)+"m"] = float(
-            (np.sign(delta).fillna(0)*v).tail(n).sum()
-        )
+    # ATR 손절 기준
+    previous = c.shift(1)
 
-    stop = float(l.iloc[-7:-1].min())
+    tr = pd.concat([
+        h-l,
+        (h-previous).abs(),
+        (l-previous).abs()
+    ], axis=1).max(axis=1)
 
-    ready = bool(
-        fresh
-        and score >= 90
-        and breakout
-        and not hot
-        and not distribution
-        and 0 < (price-stop)/price <= .10
+    atr = float(tr.tail(14).mean())
+
+    stop = min(
+        support,
+        p-atr*1.2
     )
 
-    return {
+    risk = (
+        (p-stop)/p
+        if p > 0 else 1.
+    )
+
+    risk_ok = bool(
+        np.isfinite(stop)
+        and 0 < stop < p
+        and .005 <= risk <= .10
+    )
+
+    target = (
+        p+2*(p-stop)
+        if risk_ok else None
+    )
+
+    # 신규 모의매수 조건
+    ready = bool(
+        fresh
+        and is_regular
+        and len(regular) >= 3
+        and score >= 85
+        and breakout
+        and rvol >= 1.5
+        and vwap_ok
+        and obv_up
+        and cmf > .05
+        and risk_ok
+        and not distribution
+        and not overheated
+    )
+
+    if not is_regular:
+        reasons.append(
+            "정규장 신규 매수 대기"
+        )
+
+    if len(regular) < 3:
+        reasons.append(
+            "정규장 5분봉 3개 확보 대기"
+        )
+
+    if score < 85:
+        reasons.append(
+            f"매수 기준 미달: {score}/85점"
+        )
+
+    if not breakout:
+        reasons.append(
+            "박스권 돌파 대기"
+        )
+
+    if rvol < 1.5:
+        reasons.append(
+            "돌파 거래량 부족"
+        )
+
+    if not vwap_ok:
+        reasons.append(
+            "VWAP 지지 미확인"
+        )
+
+    if not risk_ok:
+        reasons.append(
+            "손절 위험 범위 부적합"
+        )
+
+    if ready:
+        reasons.append(
+            "급등 전조 모의매수 조건 충족"
+        )
+
+    result.update({
         "score": score,
-        "price": price,
-        "vwap": vwap,
-        "rv": rv,
-        "cmf": cmf,
-        "rsi": float(rsi),
-        "fresh": fresh,
-        "breakout": breakout,
-        "hot": hot,
-        "distribution": distribution,
-        "resistance": resistance,
-        "stop": stop,
         "ready": ready,
-        "acceleration": acceleration,
-        "time": str(last),
-        "reasons": [
-            label for ok, _, label in rules if ok
-        ]
-    }
+        "resistance": round(resistance, 6),
+        "stop": round(stop, 6)
+        if risk_ok else None,
+        "target": round(target, 6)
+        if target is not None else None,
+        "reasons": reasons,
+        "atr": round(atr, 6),
+        "breakout": breakout,
+        "distribution": distribution,
+        "overheated": overheated,
+        "obv_up": obv_up,
+        "vwap_ok": vwap_ok,
+        "risk_ok": risk_ok
+    })
+
+    return result
