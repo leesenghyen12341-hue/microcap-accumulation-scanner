@@ -1,0 +1,166 @@
+name: Upgrade V28
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build V28
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          source = Path("worker_v27.py").read_text(encoding="utf-8")
+
+          start = source.index("def live_bars(symbol):")
+          end = source.index("def session_label(t):", start)
+
+          replacement = '''
+          BAR_INFO = {}
+
+          def live_bars(symbol):
+              frames = []
+              messages = []
+              now = pd.Timestamp.now(tz="America/New_York")
+
+              for interval, period in [("5m", "10d"), ("1m", "5d")]:
+                  try:
+                      g = yf.Ticker(symbol).history(
+                          period=period,
+                          interval=interval,
+                          prepost=True,
+                          auto_adjust=False,
+                          timeout=15,
+                          raise_errors=True
+                      )
+
+                      if g.empty or g.index.tz is None:
+                          messages.append(interval + ": 빈 응답")
+                          continue
+
+                      g = g.tz_convert("America/New_York")
+                      g = g.sort_index().dropna(
+                          subset=["Open","High","Low","Close","Volume"]
+                      )
+                      g = g.between_time(
+                          "04:00","20:00",inclusive="left"
+                      )
+
+                      if interval == "1m":
+                          g = g.resample("5min").agg({
+                              "Open":"first",
+                              "High":"max",
+                              "Low":"min",
+                              "Close":"last",
+                              "Volume":"sum"
+                          }).dropna(subset=["Close"])
+
+                      g = g[g.index + pd.Timedelta(minutes=5) <= now]
+                      frames.append(g)
+
+                      today = g[
+                          (g.index.date == now.date()) &
+                          (g.index.map(session_label) == session_label(now))
+                      ]
+
+                      messages.append(
+                          interval + ": " + str(len(today)) +
+                          "봉 / 거래량 " + str(int(today.Volume.sum()))
+                      )
+
+                      if interval == "5m":
+                          if len(today) >= 6 and today.Volume.sum() > 0:
+                              age = (now-today.index[-1]).total_seconds()/60
+                              if 5 <= age <= 15 and today.Volume.iloc[-1] > 0:
+                                  BAR_INFO[symbol] = " | ".join(messages)
+                                  return g
+
+                  except Exception as e:
+                      messages.append(interval + ": " + type(e).__name__)
+
+              BAR_INFO[symbol] = " | ".join(messages)
+
+              if not frames:
+                  return pd.DataFrame()
+
+              g = pd.concat(frames).sort_index(kind="stable")
+              return g[~g.index.duplicated(keep="first")]
+
+          '''
+
+          source = source[:start] + replacement + source[end:]
+
+          source = source.replace(
+              "reason = '5분봉 데이터 부족'",
+              "reason = '데이터 부족 | ' + BAR_INFO.get(s, '조회 불가')"
+          )
+
+          old = "sig=live_signal(live_bars(s)); a=state['candidates'].get(s)"
+
+          new = old + """
+                          key = os.getenv('SEC_API_KEY')
+                          if key and a and s in list(state['candidates'])[:2]:
+                              cached = a.get('sec_at')
+                              if not cached or (now-pd.Timestamp(cached)).total_seconds()>86400:
+                                  a['SEC'] = sec_scan(s,key,1)
+                                  a['sec_at'] = str(now)
+          """
+
+          if source.count(old) != 1:
+              raise RuntimeError("Signal code mismatch")
+
+          lines = source.splitlines()
+          result = []
+
+          for line in lines:
+              result.append(line)
+              if old in line:
+                  indent = line[:len(line)-len(line.lstrip())]
+                  block = [
+                      "key = os.getenv('SEC_API_KEY')",
+                      "if key and a and s in list(state['candidates'])[:2]:",
+                      "    cached = a.get('sec_at')",
+                      "    if not cached or (now-pd.Timestamp(cached)).total_seconds()>86400:",
+                      "        a['SEC'] = sec_scan(s,key,1)",
+                      "        a['sec_at'] = str(now)"
+                  ]
+                  result.extend(indent + x for x in block)
+
+          source = "\n".join(result) + "\n"
+
+          source = source.replace(
+              "checks.append({'종목':s,'판단':reason})",
+              "checks.append({'종목':s,'판단':reason,'시세조회':BAR_INFO.get(s,'미조회')})"
+          )
+
+          compile(source, "worker_v28.py", "exec")
+
+          Path("worker_v28.py").write_text(
+              source, encoding="utf-8"
+          )
+
+          print("V28 syntax check passed")
+          PY
+
+      - name: Save V28
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add worker_v28.py
+          if git diff --cached --quiet; then
+            echo "Already updated"
+          else
+            git commit -m "Upgrade worker to V28"
+            git push
+          fi
