@@ -1,4 +1,4 @@
-name: V27 server scanner
+name: V28 server scanner
 
 on:
   workflow_dispatch:
@@ -27,4 +27,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install pandas numpy yfinance requests exchange-calendars
-      - run: python worker_v27.py
+      - run: python worker_v28.py
