@@ -10,10 +10,10 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V23.0 EASY', page_icon='📈', layout='centered')
-st.title('📈 미국 주식 매집 탐지 V23.0 EASY')
+st.set_page_config(page_title='Micro-cap V24.0 EASY', page_icon='📈', layout='centered')
+st.title('📈 미국 주식 매집 탐지 V24.0 EASY')
 st.caption('쉽게 보는 미국 소형주 매집 후보 · 실제 자동 주문 없음')
-page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🔔 자동 감시','🧭 상세 분석·모의투자','🤖 자동 모의투자'], horizontal=False, key='easy_page')
+page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🔔 자동 감시','🧭 상세 분석·모의투자','🤖 자동 모의투자','⚡ 호재 찾기','🛡️ 희석 정밀 확인','💾 저장·서버 설정'], horizontal=False, key='easy_page')
 advanced=st.checkbox('전문가 설정 및 지표 표시',value=False)
 st.info('종목 찾기 → 후보 확인 → 위험 확인 순서로 이용하세요. 점수는 상승 확률이 아닙니다.')
 
@@ -571,6 +571,88 @@ def auto_paper_panel():
         st.caption('최근 조회 가격으로 평가하며 오래된 가격일 수 있습니다. 편도 슬리피지 0.3%, 비용 0.25% 가정. 일일 실현손실 2천원 도달 시 신규 매수 중지(미실현 손실 제외). 거래당 1천원은 목표 위험 예산이며 갭·지연으로 초과 가능. 실제 호가 및 봉 사이 체결 미반영.')
     panel()
 
+
+def storage_config():
+    try:
+        return str(st.secrets['SUPABASE_URL']).rstrip('/'), str(st.secrets['SUPABASE_KEY'])
+    except Exception: return None
+
+def cloud_state(method, payload=None):
+    cfg=storage_config()
+    if not cfg: raise RuntimeError('저장소 설정 필요')
+    url,key=cfg
+    headers={'apikey':key,'Authorization':'Bearer '+key,'Content-Type':'application/json','Prefer':'resolution=merge-duplicates,return=minimal'}
+    r=requests.request(method,url+'/rest/v1/scanner_state',headers=headers,params={'id':'eq.paper'} if method=='GET' else {'on_conflict':'id'},json=payload,timeout=15)
+    if not r.ok: raise RuntimeError('저장소 HTTP '+str(r.status_code))
+    return r.json() if method=='GET' else None
+
+def extra_panel():
+    if page=='⚡ 호재 찾기':
+        st.header('급등 호재 후보')
+        report=st.session_state.get('report'); names={a['티커']:a['회사명'] for a in report[3]} if report else {}
+        raw=st.text_area('검사 티커 (최대 10개)',','.join(list(names)[:10]) or 'ACNT,AEYE')
+        if st.button('호재 검색'):
+            rows=[]; failures=[]
+            for sym in list(dict.fromkeys(re.findall(r'[A-Z0-9.-]+',raw.upper())))[:10]:
+                try:
+                    news,status,ok=news_scan(sym,names.get(sym,sym))
+                    if not ok: failures.append(sym)
+                    rows.extend(dict(x,티커=sym) for x in news)
+                except Exception: failures.append(sym)
+            st.session_state['v24_news']=(rows,failures)
+        rows,failures=st.session_state.get('v24_news',([],[]))
+        for x in sorted(rows,key=lambda x:(x['판정']!='호재 후보',x['경과시간'])):
+            st.write(x['티커']+' · '+x['판정']+' · '+x['제목']); st.caption(x['날짜']+' · '+x['출처'])
+            if x['주소'].startswith('https://'): st.markdown('[기사 원문]('+x['주소']+')')
+        if failures: st.warning('조회 미확인: '+', '.join(failures))
+        st.caption('검색 후보 및 직접 입력 종목 대상. 제목 기반이며 공식 발표 검증이나 전 시장 실시간 뉴스 검색은 아님.')
+    elif page=='🛡️ 희석 정밀 확인':
+        st.header('희석 위험 확인')
+        sym=st.text_input('티커','ACNT').strip().upper()
+        if st.button('공시 검사'):
+            if not api_key(): st.warning('SEC_API_KEY 설정 필요')
+            elif re.fullmatch(r'[A-Z0-9.-]{1,12}',sym):
+                with st.spinner('공시 조회 중'):
+                    st.session_state['v24_sec']=(sym,sec_scan(sym,api_key(),3),float_data(sym))
+        result=st.session_state.get('v24_sec')
+        if result and result[0]==sym:
+            _,sec,(f,n)=result
+            st.write('상태:',sec['상태'],'위험 문구 점수:',sec['위험점수']); st.write('발행주식 수:',n,'유통주식 수:',f)
+            for e in sec['오류']: st.warning(e)
+            for x in sec['공시']:
+                st.write(x['날짜'],x['유형'],x['탐지']); st.markdown('[공시 원문]('+x['주소']+')')
+        st.subheader('공시에서 확인한 추가 발행 수량 계산')
+        n=st.number_input('현재 발행주식 수',min_value=0,step=1); extra=st.number_input('추가 발행 가능 주식 수 (직접 확인)',min_value=0,step=1)
+        if n>0: st.write(f'발행주식 증가율: {100*extra/n:.2f}% · 기존 지분 희석률: {100*extra/(n+extra):.2f}%')
+        st.caption('실제 발행 가능 수량은 자동 확정하지 않습니다. 중복 등록·행사 조건·잔여 한도는 원문 확인 필요.')
+    else:
+        st.header('저장 및 서버 설정')
+        st.write('외부 저장소:', '설정 있음' if storage_config() else '미설정')
+        st.caption('개인 전용 비공개 앱에서만 사용. 여러 세션 동시 저장 금지. 서버 감시는 별도 배포 필요.')
+        if st.button('저장소 연결 확인'):
+            try: cloud_state('GET'); st.success('읽기 연결 성공')
+            except Exception as e: st.error(str(e))
+        if st.button('현재 모의투자 기록 저장'):
+            try:
+                state=st.session_state.get('v22_paper')
+                if state is None: st.warning('먼저 모의투자 화면을 여세요.')
+                else: cloud_state('POST',{'id':'paper','payload':state}); st.success('저장 성공')
+            except Exception as e: st.error(str(e))
+        if st.button('저장 기록 불러오기 (현재 기록 교체)'):
+            try:
+                rows=cloud_state('GET')
+                if rows: st.session_state['v22_paper']=rows[0]['payload']; st.success('불러오기 성공')
+                else: st.info('저장 기록 없음')
+            except Exception as e: st.error(str(e))
+        st.code('create table public.scanner_state (id text primary key, payload jsonb not null);\nalter table public.scanner_state enable row level security;',language='sql')
+        st.caption('Supabase SQL Editor에서 1회 실행. 서버 전용 service_role 키는 Secrets에만 저장. 공개 앱에는 연결하지 마세요.')
+        st.code('SUPABASE_URL = "https://YOUR_PROJECT.supabase.co"\nSUPABASE_KEY = "YOUR_SERVER_KEY"',language='toml')
+        st.write('24시간 감시: 현재 미연결. 앱을 닫으면 기존 세션 감시는 중단될 수 있습니다.')
+
+if page in ('⚡ 호재 찾기','🛡️ 희석 정밀 확인','💾 저장·서버 설정'):
+    extra_panel()
+    st.stop()
+
 if page=='🤖 자동 모의투자':
     auto_paper_panel()
     st.stop()
@@ -582,7 +664,7 @@ if page=='🔔 자동 감시':
 
 
     # V9: session-scoped watch, no automatic orders.
-    st.subheader('🔔 자동 매집 감시 V23.0 EASY')
+    st.subheader('🔔 자동 매집 감시 V24.0 EASY')
     st.caption('앱이 열린 연결에서만 작동합니다. 일봉 점수는 장중 실시간 신호가 아닙니다. 감시 이력은 현재 세션에만 보관됩니다.')
     prior_report=st.session_state.get('report')
     if st.button('최근 검색 후보를 감시 목록에 추가'):
@@ -657,7 +739,7 @@ if page=='🔔 자동 감시':
     st.divider()
 
     # V10: bounded rotating universe scanner; separate from personal watch.
-    st.subheader('🌐 미국 소형주 순환 자동 검색 V23.0 EASY')
+    st.subheader('🌐 미국 소형주 순환 자동 검색 V24.0 EASY')
     st.caption('한 번에 일부 종목을 검사하고 다음 구간으로 이동합니다. 앱 연결 중에만 실행됩니다. 일봉은 최근 완료 거래일 기준으로 제한합니다.')
     rot_n=st.selectbox('회차별 검색 종목 수',[20,50,100,200,300],index=1,key='rot_n')
     rot_min=st.radio('순환 간격(분)',[5,15,30],index=1,horizontal=True,key='rot_min')
@@ -917,7 +999,7 @@ if 'report' in st.session_state:
                 st.write('박스 폭(%):',a['박스폭(%)'],'ATR(14):',a['ATR'])
                 st.write('최근 봉 윗꼬리(%):',a['윗꼬리비율(%)'])
                 st.markdown("---")
-                st.write('과거 신호 검증 (V23.0 EASY)')
+                st.write('과거 신호 검증 (V24.0 EASY)')
                 with st.container():
                     bt_panel([a['티커']], 'bt_'+a['티커'])
                 if a['관찰가'] is not None:
@@ -984,5 +1066,5 @@ if 'report' in st.session_state:
                 st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
                 st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'종합판단':verdict(a,combined(a)),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V23.0 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
+    if export: st.download_button('📥 V24.0 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 및 ATR 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
