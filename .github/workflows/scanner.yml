@@ -1,9 +1,9 @@
-name: V28 server scanner
+name: V32 Automatic Server Scanner
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '7,17,27,37,47,57 * * * 1-5'
+    - cron: '3-58/5 * * * 1-6'
 
 permissions:
   contents: read
@@ -16,6 +16,7 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
@@ -23,10 +24,25 @@ jobs:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       ALLOW_UNVERIFIED_PAPER: 'true'
+      PYTHONUNBUFFERED: '1'
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install pandas numpy yfinance requests exchange-calendars
-      - run: python worker_v28.py
+
+      - name: Check execution trigger
+        run: |
+          echo "Trigger: ${{ github.event_name }}"
+          date -u
+
+      - name: Install packages
+        run: |
+          pip install pandas numpy yfinance requests exchange-calendars
+
+      - name: Run automatic scanner
+        run: python -u worker_v28.py
