@@ -10,8 +10,8 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V8.1', page_icon='📈', layout='wide')
-st.title('📈 미국 주식 매집 탐지 V8.1')
+st.set_page_config(page_title='Micro-cap V9.0', page_icon='📈', layout='wide')
+st.title('📈 미국 주식 매집 탐지 V9.0')
 st.caption('초기 매집 + 프리마켓 + 뉴스 후보 + SEC 공시 위험 신호')
 
 KOREAN_NAMES={'PDYN':'팰러다인 AI','CAPR':'카프리코 테라퓨틱스','APRE':'아프레아 테라퓨틱스','BTAI':'바이오엑셀 테라퓨틱스','NNOX':'나녹스','ADGM':'아다지오 메디컬 홀딩스','ACNT':'어센트 인더스트리스'}
@@ -347,6 +347,81 @@ def market_cap(s):
     except Exception: pass
     return None
 
+
+# V9: session-scoped watch, no automatic orders.
+st.subheader('🔔 자동 매집 감시 V9.0')
+st.caption('앱이 열린 연결에서만 작동합니다. 일봉 점수는 장중 실시간 신호가 아닙니다. 감시 이력은 현재 세션에만 보관됩니다.')
+prior_report=st.session_state.get('report')
+if st.button('최근 검색 후보를 감시 목록에 추가'):
+    old=st.session_state.get('watch_symbols','')
+    extra=','.join(a['티커'] for a in prior_report[3]) if prior_report else ''
+    st.session_state['watch_symbols']=','.join(dict.fromkeys(x for x in (old+','+extra).split(',') if x))
+watch_text=st.text_area('감시 티커 (최대 10개)',value='PDYN,CAPR,APRE,BTAI,NNOX',key='watch_symbols')
+watch_symbols=tuple(dict.fromkeys(x for x in re.split(r'[,\s]+',watch_text.upper()) if re.fullmatch(r'[A-Z0-9.-]+',x)))[:10]
+watch_minutes=st.radio('자동 감시 간격 (분)',[5,15,30],horizontal=True)
+watch_session=st.radio('감시 시장',['정규장','프리마켓'],horizontal=True,key='watch_market')
+watch_auto=st.checkbox('자동 감시 시작',value=False)
+watch_telegram=st.checkbox('텔레그램 신호 전송 (Secrets 설정 필요)',value=False)
+
+@st.fragment(run_every=watch_minutes*60 if watch_auto else None)
+def watch_panel():
+    manual_run=st.button('지금 감시 실행',key='watch_now')
+    cfg=(watch_symbols,watch_session,watch_minutes)
+    if st.session_state.get('watch_cfg')!=cfg:
+        st.session_state['watch_cfg']=cfg
+        st.session_state['watch_prev']={}
+        st.session_state['watch_last']=0
+        st.session_state['watch_rows']=[]
+    due=time.time()-st.session_state.get('watch_last',0)>=watch_minutes*60
+    if (manual_run or (watch_auto and due)) and watch_symbols:
+        st.session_state['watch_last']=time.time()
+        previous=st.session_state.setdefault('watch_prev',{})
+        history=st.session_state.setdefault('watch_history',[])
+        rows=[]; alerts=[]
+        try: data=prices(watch_symbols)
+        except Exception: data=pd.DataFrame()
+        for sym in watch_symbols:
+            try:
+                g=data[sym] if isinstance(data.columns,pd.MultiIndex) else data
+                a=analyze(g)
+                if a is None: raise ValueError('일봉 부족')
+                intr=intraday(sym,'5m',watch_session)
+                fresh=bool(intr and intr['경과분']<=20 and intr['봉수']>=2)
+                above=bool(fresh and intr['주가']>intr['VWAP']) if fresh else None
+                breakout=bool(fresh and intr['주가']>a['박스상단']) if fresh else None
+                old=previous.get(sym); signals=[]
+                if old:
+                    if a['매집점수']>=75 and old['score']<75: signals.append('매집 75점 신규 진입')
+                    if a['매집점수']-old['score']>=10: signals.append('매집 점수 10점 이상 상승')
+                    if a['분산의심'] and not old['dist']: signals.append('분산 위험 증가')
+                    if above is True and old['above'] is False: signals.append('VWAP 상향 돌파 관찰')
+                    if breakout is True and old['breakout'] is False: signals.append('박스 상단 돌파 관찰')
+                previous[sym]={'score':a['매집점수'],'dist':a['분산의심'],'above':above,'breakout':breakout}
+                row={'티커':sym,'매집점수':a['매집점수'],'일봉기준':a['데이터날짜'],'장중주가':round(intr['주가'],4) if fresh else None,'VWAP상회':above,'신호':', '.join(signals) or ('기준 저장' if not old else '변화 없음'),'장중상태':'최근 봉' if fresh else '지연·미확인'}
+                rows.append(row)
+                if signals:
+                    event={'한국시간':str(pd.Timestamp.now(tz='Asia/Seoul')),**row}; history.append(event); alerts.append(sym+': '+row['신호'])
+            except Exception: rows.append({'티커':sym,'신호':'조회 실패'})
+        st.session_state['watch_rows']=rows
+        st.session_state['watch_history']=history[-500:]
+        if alerts and watch_telegram:
+            try:
+                token=st.secrets['TELEGRAM_BOT_TOKEN']; chat=st.secrets['TELEGRAM_CHAT_ID']
+                response=requests.post(f'https://api.telegram.org/bot{token}/sendMessage',json={'chat_id':chat,'text':'V9 감시 신호 (매수 지시 아님)\n'+'\n'.join(alerts)},timeout=10)
+                st.session_state['watch_delivery']='전송 성공' if response.ok and response.json().get('ok') else '전송 실패'
+            except Exception: st.session_state['watch_delivery']='전송 실패 · Secrets 확인'
+    last=st.session_state.get('watch_last',0)
+    if last: st.caption('최근 감시 시각: '+str(pd.Timestamp(last,unit='s',tz='UTC').tz_convert('Asia/Seoul')))
+    if st.session_state.get('watch_rows'): st.dataframe(pd.DataFrame(st.session_state['watch_rows']),hide_index=True)
+    if st.session_state.get('watch_delivery'): st.caption(st.session_state['watch_delivery'])
+    history=st.session_state.get('watch_history',[])
+    if history:
+        st.write('최근 변화 신호'); st.dataframe(pd.DataFrame(history[-30:]),hide_index=True)
+        st.download_button('감시 이력 CSV',pd.DataFrame(history).to_csv(index=False).encode('utf-8-sig'),'watch_history.csv','text/csv')
+    st.caption('최초 조회는 비교 기준만 저장합니다. 감시 중 SEC·뉴스 자동 재검사는 하지 않습니다. 지연 봉은 돌파 판단에서 제외합니다.')
+watch_panel()
+st.divider()
+
 st.subheader('⚙️ 검색 설정')
 mode=st.radio('검색 방식',['미국 시장 자동 검색','관심 종목 직접 입력'])
 if mode=='미국 시장 자동 검색':
@@ -380,7 +455,7 @@ if st.button('SEC 연결 테스트'):
             d=query_filings('AAPL',key,(datetime.now(timezone.utc).date()-pd.Timedelta(days=90)).isoformat(),key_id=hashlib.sha256(key.encode()).hexdigest())
             st.success(f"SEC API 연결 성공: {len(d['filings'])}건 응답")
         except Exception as e: st.error(str(e))
-if st.button('🔍 V8.1 매집 종목 검색'):
+if st.button('🔍 V9.0 매집 종목 검색'):
     st.session_state.pop('report',None)
     for k in list(st.session_state):
         if k.startswith('news_') and k.endswith('_data'): del st.session_state[k]
@@ -473,7 +548,7 @@ if 'report' in st.session_state:
             st.write('20일 박스 하단 / 상단($):',a['박스하단'],a['박스상단'])
             st.write('박스 폭(%):',a['박스폭(%)'],'ATR(14):',a['ATR'])
             st.write('최근 봉 윗꼬리(%):',a['윗꼬리비율(%)'])
-            with st.expander('과거 신호 검증 (V8.1)'):
+            with st.expander('과거 신호 검증 (V9.0)'):
                 bt_panel([a['티커']], 'bt_'+a['티커'])
             if a['관찰가'] is not None:
                 st.write('일봉 돌파 관찰가 / 무효화 가격 / 2R 목표($):',a['관찰가'],a['손절가'],a['목표가'])
@@ -533,5 +608,5 @@ if 'report' in st.session_state:
             st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
             st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'종합판단':verdict(a,combined(a)),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V8.1 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v81.csv','text/csv')
+    if export: st.download_button('📥 V9.0 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v90.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 및 ATR 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
