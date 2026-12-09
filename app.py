@@ -634,6 +634,8 @@ if "v4_result" in st.session_state:
                 st.info(f"탐지된 위험 신호: {risk}점")
 
             st.caption("SEC 상태: " + sec["상태"])
+if sec.get("오류"):
+    st.error(sec["오류"])
 
             if risk is not None:
                 st.write("최근 30일 관련 공시:", sec["30일공시"])
