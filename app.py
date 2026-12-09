@@ -5,9 +5,11 @@ import yfinance as yf
 import requests, re, io, time
 from datetime import datetime, timezone
 from html import unescape
+from urllib.parse import urlparse
+import hashlib
 
-st.set_page_config(page_title='Micro-cap V4.3', page_icon='📈', layout='wide')
-st.title('📈 미국 주식 매집 탐지 V4.3')
+st.set_page_config(page_title='Micro-cap V4.4', page_icon='📈', layout='wide')
+st.title('📈 미국 주식 매집 탐지 V4.4')
 st.caption('일봉 기반 매집 후보 + SEC 공시 위험 신호')
 
 @st.cache_data(ttl=3600)
@@ -49,7 +51,7 @@ def api_key():
     except Exception: return ''
 
 @st.cache_data(ttl=21600,show_spinner=False)
-def query_filings(symbol, _key, start_date, size=50):
+def query_filings(symbol, _key, start_date, size=50, key_id=""):
     payload={'query': f'ticker:{symbol} AND filedAt:[{start_date} TO *]', 'from':'0','size':str(size),'sort':[{'filedAt':{'order':'desc'}}]}
     try:
         r=requests.post('https://api.sec-api.io',headers={'Authorization':_key},json=payload,timeout=25)
@@ -60,17 +62,43 @@ def query_filings(symbol, _key, start_date, size=50):
     if not isinstance(data.get('filings'),list): raise RuntimeError('SEC API 응답 형식 오류')
     return data
 
+@st.cache_data(ttl=21600,show_spinner=False)
+def filing_text(url, _key, key_id):
+    u=urlparse(url)
+    if u.scheme!='https' or u.hostname not in ('www.sec.gov','sec.gov') or not u.path.startswith('/Archives/'):
+        raise RuntimeError('지원하지 않는 공시 주소')
+    try:
+        r=requests.get('https://archive.sec-api.io'+u.path,params={'token':_key},timeout=25)
+    except requests.RequestException:
+        raise RuntimeError('본문 연결 실패') from None
+    if r.status_code!=200: raise RuntimeError(f'본문 HTTP {r.status_code}')
+    text=re.sub(r'<(?:script|style)\b[^>]*>.*?</(?:script|style)>',' ',r.text,flags=re.I|re.S)
+    text=unescape(re.sub(r'<[^>]+>',' ',text))
+    text=re.sub(r'\s+',' ',text).strip()
+    if len(text)<300 or re.search(r'access denied|request rate threshold exceeded',text[:500],re.I):
+        raise RuntimeError('본문 확인 불가')
+    return text
+
+PATTERNS={
+    'ATM':(r'at.the.market (?:offering|sales|equity)|at.the.market program',35),
+    'ELOC':(r'equity line of credit|committed equity facility|standby equity purchase agreement',35),
+    'Offering':(r'registered direct offering|public offering|private placement',30),
+    'Warrant':(r'\bwarrants?\b',20),
+    'Convertible':(r'convertible (?:notes?|debt|debentures?|preferred|securities)',25),
+    'Reverse Split':(r'reverse (?:stock|share) split',15),
+}
+
 def blank_sec():
     return {'위험점수':None,'상태':'미검사','공시':[],'키워드':[],'30일공시':None,'90일공시':None,'오류':[],'SEC주소':'https://www.sec.gov/edgar/search/'}
 
-def sec_scan(symbol,key):
+def sec_scan(symbol,key,body_limit):
     out=blank_sec()
     try:
         today=datetime.now(timezone.utc).date()
         start=(today-pd.Timedelta(days=90)).isoformat()
-        data=query_filings(symbol,key,start)
+        data=query_filings(symbol,key,start,key_id=hashlib.sha256(key.encode()).hexdigest())
         forms=('8-K','6-K','10-Q','10-K','20-F','S-1','S-3','F-1','F-3','424B','EFFECT','DEF 14A','PRE 14A','POS AM')
-        selected=[]; signals=set(); points=0
+        selected=[]; signals=set(); points=0; bodies=0; hits=set(); eligible=0
         for f in data['filings']:
             form=str(f.get('formType','')); date=str(f.get('filedAt',''))[:10]
             if not form.startswith(forms): continue
@@ -81,13 +109,31 @@ def sec_scan(symbol,key):
             if form.startswith('424B'): found.append('투자설명서'); signals.add('투자설명서')
             if form=='EFFECT': found.append('등록 효력 발생'); signals.add('등록 효력 발생')
             selected.append(age)
-            out['공시'].append({'날짜':date,'유형':form,'탐지':', '.join(found) or '본문 미검사','주소':f.get('linkToFilingDetails') or out['SEC주소']})
+            url=f.get('linkToFilingDetails') or out['SEC주소']
+            detail={'날짜':date,'유형':form,'탐지':', '.join(found) or '본문 미검사','주소':url}
+            if form!='EFFECT':
+                eligible+=1
+                if bodies<body_limit:
+                    bodies+=1
+                    try:
+                        text=filing_text(url,key,hashlib.sha256(key.encode()).hexdigest())
+                        matches=[]
+                        for label,(pattern,weight) in PATTERNS.items():
+                            m=re.search(pattern,text,re.I)
+                            if m:
+                                hits.add(label); signals.add(label)
+                                matches.append(label+': '+text[max(0,m.start()-90):m.end()+110])
+                        detail['탐지']=' | '.join(found+matches) or '본문 키워드 미탐지'
+                    except Exception as e:
+                        detail['탐지']='본문 조회 실패'; out['오류'].append(str(e))
+            out['공시'].append(detail)
         total=data.get('total',{}); total=total.get('value',0) if isinstance(total,dict) else total
         if len(data['filings'])<50 and int(total)<=len(data['filings']):
             out['30일공시']=sum(x<=30 for x in selected); out['90일공시']=len(selected)
         out['키워드']=sorted(signals)
         out['상태']='부분 확인'
-        out['오류'].append('공시 목록만 확인: ATM·워런트·전환증권 등 본문 및 실제 희석 규모 미검사')
+        out['위험점수']=min(100,sum(PATTERNS[x][1] for x in hits)) if hits else None
+        out['오류'].append(f'본문 요청 시도 {bodies}/{eligible}건. 키워드 점수는 확인된 신호의 하한이며 과거·종료 계약도 포함될 수 있습니다. 실제 희석 규모 및 첨부문서 미검증.')
     except Exception as e:
         out['상태']='SEC 조회 실패'; out['오류'].append(str(e))
     return out
@@ -114,14 +160,16 @@ turnover=st.number_input('최소 평균 일거래대금($)',min_value=0,value=10
 unknown_cap=st.checkbox('시가총액 미확인 종목 포함',value=False)
 exclude_dist=st.checkbox('분산 의심 종목 제외',value=True)
 st.subheader('🛡️ SEC 설정')
-st.caption('무료 호출 절약: 후보별 공시 목록 1회 요청, 6시간 캐시. 본문 미검사로 희석 점수는 미확인입니다.')
+st.caption('무료 호출 절약: 후보별 목록 1회 + 본문 최대 설정 횟수, 6시간 캐시.')
 use_sec=st.checkbox('SEC 공시 분석 사용',value=True)
 key=api_key()
 st.caption('SEC API 키 등록됨' if key else 'SEC API 키 미등록')
 limit=st.selectbox('SEC 심층 분석 최대 후보 수',[1,3,5,10],index=1)
+body_limit=st.selectbox('후보별 본문 최대 요청 수',[1,2,3,5],index=1)
+st.caption(f'검색당 SEC 최대 요청: {limit*(1+body_limit)}회 (캐시 미적중 기준)')
 risk_limit=st.slider('제외할 희석 위험 점수',0,100,60,5)
 exclude_risk=st.checkbox('희석 위험 점수 이상 종목 제외',value=True)
-exclude_unknown=st.checkbox('SEC 미확인·부분 확인 종목 제외',value=False)
+exclude_unknown=st.checkbox('SEC 미확인·부분 확인 종목 제외 (현재 모든 후보가 부분 확인)',value=False)
 if st.button('SEC 연결 테스트'):
     if not key: st.error('Secrets에 SEC_API_KEY를 등록하세요.')
     else:
@@ -129,7 +177,7 @@ if st.button('SEC 연결 테스트'):
             d=query_filings('AAPL',key,(datetime.now(timezone.utc).date()-pd.Timedelta(days=90)).isoformat())
             st.success(f"SEC API 연결 성공: {len(d['filings'])}건 응답")
         except Exception as e: st.error(str(e))
-if st.button('🔍 V4.3 매집 종목 검색'):
+if st.button('🔍 V4.4 매집 종목 검색'):
     st.session_state.pop('report',None)
     if lo>hi or (use_sec and not key): st.error('가격 범위와 SEC API 키을 확인하세요.'); st.stop()
     try:
@@ -164,7 +212,7 @@ if st.button('🔍 V4.3 매집 종목 검색'):
             a['시가총액($)']=cap
             sec=blank_sec()
             if use_sec and checked<limit:
-                sec=sec_scan(s,key); checked+=1
+                sec=sec_scan(s,key,body_limit); checked+=1
             a['SEC']=sec; risk=sec['위험점수']
             diagnostics.append({'티커':s,'상태':sec['상태'],'오류':' | '.join(sec['오류'])})
             if use_sec and exclude_risk and risk is not None and risk>=risk_limit: continue
@@ -203,5 +251,5 @@ if 'report' in st.session_state:
             st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
             st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V4.3 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v43.csv','text/csv')
-st.info('일봉 기반 참고 지표입니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 본문은 검사하지 않고, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
+    if export: st.download_button('📥 V4.4 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v44.csv','text/csv')
+st.info('일봉 기반 참고 지표입니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
