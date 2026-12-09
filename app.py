@@ -61,7 +61,7 @@ def score_group(g):
     g["score"] = (g["obv_up"].astype(int)+g["above_vwap"].astype(int)+g["vol_expand"].astype(int)+g["cmf_pos"].astype(int))*25
     return g
 
-result = raw.groupby("symbol", group_keys=False).apply(score_group).reset_index(drop=True)
+result = pd.concat([score_group(g) for _, g in raw.groupby("symbol")], ignore_index=True)
 latest = result.groupby("symbol", as_index=False).tail(1).copy()
 c1,c2 = st.columns(2)
 with c1:
