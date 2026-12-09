@@ -22,58 +22,35 @@ jobs:
           from pathlib import Path
 
           source = Path("worker_v26.py").read_text(encoding="utf-8")
+          lines = source.splitlines()
+          result = []
+          changed = 0
 
-          old = "else: reason=paper_step(state,s,sig,a,rate) if s in state['positions'] else '장중 진입 조건 미충족'"
+          for line in lines:
+              if "else: reason=paper_step" in line and "장중 진입 조건 미충족" in line:
+                  indent = line[:len(line)-len(line.lstrip())]
+                  block = [
+                      "else:",
+                      "    if s in state['positions']:",
+                      "        reason = paper_step(state,s,sig,a,rate)",
+                      "    elif not sig:",
+                      "        reason = '5분봉 데이터 부족'",
+                      "    elif not sig.get('fresh'):",
+                      "        reason = '최신 시세 부족'",
+                      "    elif not a:",
+                      "        reason = '검색 후보 없음'",
+                      "    else:",
+                      "        reason = '진입 조건 미충족 | ' + str({k: sig.get(k) for k in ('price','vwap','rv','threshold','ob','session')})",
+                  ]
+                  result.extend(indent + x for x in block)
+                  changed += 1
+              else:
+                  result.append(line)
 
-          new = """else:
-                          if s in state['positions']:
-                              reason = paper_step(state,s,sig,a,rate)
-                          elif not sig:
-                              reason = '5분봉 데이터 부족'
-                          elif not sig['fresh']:
-                              reason = '최신 시세 부족'
-                          elif not a:
-                              reason = '검색 후보 없음'
-                          elif a['매집점수'] < 75:
-                              reason = f"매집점수 {a['매집점수']}/75 미달"
-                          elif sig['rv'] is None:
-                              reason = '비교 거래량 부족'
-                          elif sig['rv'] < sig['threshold']:
-                              reason = f"RVOL {sig['rv']:.2f}/{sig['threshold']} 미달"
-                          elif sig['price'] <= sig['vwap']:
-                              reason = 'VWAP 아래'
-                          elif sig['ob'] <= 0:
-                              reason = 'OBV 상승 조건 미충족'
-                          else:
-                              reason = '추가 조건 미충족'"""
-
-          if source.count(old) != 1:
+          if changed != 1:
               raise RuntimeError("Original code mismatch")
 
-          lines = new.splitlines()
-          new = lines[0] + "\n" + "\n".join(
-              line[10:] for line in lines[1:]
-          )
-
-          source = source.replace(old, new, 1)
-
-          old_check = "checks.append({'종목':s,'판단':reason})"
-
-          new_check = """checks.append({
-                          '종목': s,
-                          '판단': reason,
-                          '매집점수': a.get('매집점수') if a else None,
-                          '현재가': sig['price'] if sig else None,
-                          'VWAP': sig['vwap'] if sig else None,
-                          'RVOL': sig['rv'] if sig else None,
-                          'OBV': sig['ob'] if sig else None,
-                          '거래시간': sig['session'] if sig else None
-                      })"""
-
-          if source.count(old_check) != 1:
-              raise RuntimeError("Check code mismatch")
-
-          source = source.replace(old_check, new_check, 1)
+          source = "\n".join(result) + "\n"
 
           compile(source, "worker_v27.py", "exec")
 
@@ -81,22 +58,17 @@ jobs:
               source, encoding="utf-8"
           )
 
-          workflow = Path(".github/workflows/scanner.yml")
-          config = workflow.read_text(encoding="utf-8")
-
-          if "worker_v26.py" not in config:
-              raise RuntimeError("Workflow mismatch")
-
-          workflow.write_text(
-              config.replace("worker_v26.py", "worker_v27.py"),
-              encoding="utf-8"
-          )
+          print("V27 syntax check passed")
           PY
 
       - name: Save V27
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add worker_v27.py .github/workflows/scanner.yml
-          git commit -m "Upgrade scanner to V27"
-          git push
+          git add worker_v27.py
+          if git diff --cached --quiet; then
+            echo "Already updated"
+          else
+            git commit -m "Upgrade worker to V27"
+            git push
+          fi
