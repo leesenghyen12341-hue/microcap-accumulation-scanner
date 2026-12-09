@@ -1,8 +1,8 @@
-name: V26 server scanner
+name: V27 server scanner
 on:
   workflow_dispatch:
   schedule:
-    - cron: '7,22,37,52 * * * 1-5'
+    - cron: '7,17,27,37,47,57 * * * 1-5'
 permissions:
   contents: read
 concurrency:
@@ -16,7 +16,7 @@ jobs:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
       SEC_API_KEY: ${{ secrets.SEC_API_KEY }}
-      ALLOW_UNVERIFIED_PAPER: 'false'
+      ALLOW_UNVERIFIED_PAPER: 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
