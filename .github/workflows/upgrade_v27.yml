@@ -1,0 +1,102 @@
+name: Upgrade V27
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build V27
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          source = Path("worker_v26.py").read_text(encoding="utf-8")
+
+          old = "else: reason=paper_step(state,s,sig,a,rate) if s in state['positions'] else '장중 진입 조건 미충족'"
+
+          new = """else:
+                          if s in state['positions']:
+                              reason = paper_step(state,s,sig,a,rate)
+                          elif not sig:
+                              reason = '5분봉 데이터 부족'
+                          elif not sig['fresh']:
+                              reason = '최신 시세 부족'
+                          elif not a:
+                              reason = '검색 후보 없음'
+                          elif a['매집점수'] < 75:
+                              reason = f"매집점수 {a['매집점수']}/75 미달"
+                          elif sig['rv'] is None:
+                              reason = '비교 거래량 부족'
+                          elif sig['rv'] < sig['threshold']:
+                              reason = f"RVOL {sig['rv']:.2f}/{sig['threshold']} 미달"
+                          elif sig['price'] <= sig['vwap']:
+                              reason = 'VWAP 아래'
+                          elif sig['ob'] <= 0:
+                              reason = 'OBV 상승 조건 미충족'
+                          else:
+                              reason = '추가 조건 미충족'"""
+
+          if source.count(old) != 1:
+              raise RuntimeError("Original code mismatch")
+
+          lines = new.splitlines()
+          new = lines[0] + "\n" + "\n".join(
+              line[10:] for line in lines[1:]
+          )
+
+          source = source.replace(old, new, 1)
+
+          old_check = "checks.append({'종목':s,'판단':reason})"
+
+          new_check = """checks.append({
+                          '종목': s,
+                          '판단': reason,
+                          '매집점수': a.get('매집점수') if a else None,
+                          '현재가': sig['price'] if sig else None,
+                          'VWAP': sig['vwap'] if sig else None,
+                          'RVOL': sig['rv'] if sig else None,
+                          'OBV': sig['ob'] if sig else None,
+                          '거래시간': sig['session'] if sig else None
+                      })"""
+
+          if source.count(old_check) != 1:
+              raise RuntimeError("Check code mismatch")
+
+          source = source.replace(old_check, new_check, 1)
+
+          compile(source, "worker_v27.py", "exec")
+
+          Path("worker_v27.py").write_text(
+              source, encoding="utf-8"
+          )
+
+          workflow = Path(".github/workflows/scanner.yml")
+          config = workflow.read_text(encoding="utf-8")
+
+          if "worker_v26.py" not in config:
+              raise RuntimeError("Workflow mismatch")
+
+          workflow.write_text(
+              config.replace("worker_v26.py", "worker_v27.py"),
+              encoding="utf-8"
+          )
+          PY
+
+      - name: Save V27
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add worker_v27.py .github/workflows/scanner.yml
+          git commit -m "Upgrade scanner to V27"
+          git push
