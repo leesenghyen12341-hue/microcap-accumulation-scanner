@@ -10,9 +10,36 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V6.1', page_icon='📈', layout='wide')
-st.title('📈 미국 주식 매집 탐지 V6.1')
+st.set_page_config(page_title='Micro-cap V7.0', page_icon='📈', layout='wide')
+st.title('📈 미국 주식 매집 탐지 V7.0')
 st.caption('초기 매집 + 프리마켓 + 뉴스 후보 + SEC 공시 위험 신호')
+
+KOREAN_NAMES={'PDYN':'팰러다인 AI','CAPR':'카프리코 테라퓨틱스','APRE':'아프레아 테라퓨틱스','BTAI':'바이오엑셀 테라퓨틱스','NNOX':'나녹스','ADGM':'아다지오 메디컬 홀딩스','ACNT':'어센트 인더스트리스'}
+@st.cache_data(ttl=3600,show_spinner=False)
+def float_data(symbol):
+    try:
+        d=yf.Ticker(symbol).info
+        f=d.get('floatShares'); n=d.get('sharesOutstanding')
+        return (int(f) if f and f>0 else None,int(n) if n and n>0 else None)
+    except Exception: return None,None
+
+@st.cache_data(ttl=86400,show_spinner=False)
+def translate_ko(text):
+    # Optional external translation; no credentials are sent.
+    try:
+        r=requests.get('https://api.mymemory.translated.net/get',params={'q':text,'langpair':'en|ko'},timeout=8)
+        r.raise_for_status(); d=r.json()
+        if str(d.get('responseStatus'))!='200': return None
+        t=unescape(d['responseData']['translatedText'])
+        return t if t and t!=text else None
+    except Exception: return None
+
+def verdict(a, news):
+    risk=a['SEC']['위험점수']; dist=a['분산점수']
+    if a['과열'] or a['분산의심'] or dist>=50 or (risk is not None and risk>=60): return '회피·위험 신호'
+    if a['SEC']['상태']!='확인' or risk is None: return '대기 · SEC 원문 및 희석 검증 필요'
+    if a['관찰가'] is None or news is None: return '대기 · 가격 또는 뉴스 검증 필요'
+    return '진입 관찰 후보' if a['초기매집'] and a['매집점수']>=75 else '대기 · 추가 수급 확인'
 
 @st.cache_data(ttl=3600)
 def universe():
@@ -56,7 +83,7 @@ def analyze(g):
     points=max(0,sum(w for ok,w,_ in rules if ok)-20*hot-25*dist)
     entry=float(h.tail(5).max()); stop=float(l.tail(5).min()); risk=entry-stop
     plan=bool(0<risk/entry<=.10 and not hot and not dist)
-    return {'주가($)':round(float(c.iloc[-1]),4),'매집점수':points,'RVOL':round(float(rv),2),'CMF':round(float(cmf),3),'5일등락률(%)':round(float(ret*100),2),'평균거래대금($)':int((c*v).tail(20).mean()),'분산의심':dist,'초기매집':early,'과열':hot,'분석근거':', '.join(t for ok,_,t in rules if ok),'데이터날짜':str(g.index[-1].date()),'관찰가':round(entry,4) if plan else None,'손절가':round(stop,4) if plan else None,'목표가':round(entry+2*risk,4) if plan else None}
+    return {'주가($)':round(float(c.iloc[-1]),4),'매집점수':points,'RVOL':round(float(rv),2),'CMF':round(float(cmf),3),'5일등락률(%)':round(float(ret*100),2),'평균거래대금($)':int((c*v).tail(20).mean()),'분산의심':dist,'분산점수':min(100,30*int(not ob)+25*int(cmf<-.05)+25*int(daily<-.05 and rv>2)+20*int(wick>.5 and rv>2)),'초기매집':early,'과열':hot,'분석근거':', '.join(t for ok,_,t in rules if ok),'데이터날짜':str(g.index[-1].date()),'관찰가':round(entry,4) if plan else None,'손절가':round(stop,4) if plan else None,'목표가':round(entry+2*risk,4) if plan else None}
 
 @st.cache_data(ttl=120,show_spinner=False)
 def intraday(symbol, interval, session):
@@ -81,6 +108,7 @@ def news_scan(symbol, name):
     rows=[]; statuses={}; seen=set(); now=pd.Timestamp.now(tz='UTC')
     def add(title, date, publisher, url, source):
         if not title or date is None: return
+        if re.search(r'stock price today|live chart|stock quote|price history',title,re.I): return
         try:
             dt=pd.to_datetime(date,unit='s',utc=True) if isinstance(date,(int,float)) else pd.to_datetime(date,utc=True)
             age=(now-dt).total_seconds()/3600
@@ -258,7 +286,7 @@ if st.button('SEC 연결 테스트'):
             d=query_filings('AAPL',key,(datetime.now(timezone.utc).date()-pd.Timedelta(days=90)).isoformat(),key_id=hashlib.sha256(key.encode()).hexdigest())
             st.success(f"SEC API 연결 성공: {len(d['filings'])}건 응답")
         except Exception as e: st.error(str(e))
-if st.button('🔍 V6.1 매집 종목 검색'):
+if st.button('🔍 V7.0 매집 종목 검색'):
     st.session_state.pop('report',None)
     for k in list(st.session_state):
         if k.startswith('news_') and k.endswith('_data'): del st.session_state[k]
@@ -327,10 +355,21 @@ if 'report' in st.session_state:
         sec=a['SEC']; risk=sec['위험점수']; cap=a['시가총액($)']
         with st.container(border=True):
             st.subheader(f"{i}. {a['티커']} | {a['매집점수']}점")
-            st.caption(a['회사명']); st.caption({'PDYN':'팰러다인 AI','CAPR':'카프리코 테라퓨틱스','APRE':'아프레아 테라퓨틱스','BTAI':'바이오엑셀 테라퓨틱스','NNOX':'나녹스','ADGM':'아다지오 메디컬 홀딩스'}.get(a['티커'],'한글 회사명 미등록')); st.caption('데이터 기준: '+a['데이터날짜'])
+            st.caption(a['회사명']); st.caption(KOREAN_NAMES.get(a['티커'],'한글 회사명 미등록')); st.caption('데이터 기준: '+a['데이터날짜'])
             c1,c2=st.columns(2); c1.metric('주가($)',a['주가($)']); c2.metric('거래량 배율',a['RVOL'])
             st.progress(a['매집점수']/100); st.write('CMF:',a['CMF']); st.write('5일 등락률(%):',a['5일등락률(%)']); st.write('매집 근거:',a['분석근거'])
             st.write('시가총액: '+(f'${cap:,.0f}' if cap is not None else '미확인'))
+            st.metric('물량 분산 위험 신호 (휴리스틱)',a['분산점수'])
+            st.write('종합 판단:',verdict(a,combined(a)))
+            st.caption('분산 점수는 실제 매도 주체나 확률을 의미하지 않습니다.')
+            with st.expander('유통주식 수 · 주식 구조'):
+                if st.button('주식 구조 조회',key='float_'+a['티커']):
+                    st.session_state['floatdata_'+a['티커']]=float_data(a['티커'])
+                if 'floatdata_'+a['티커'] in st.session_state:
+                    f,n=st.session_state['floatdata_'+a['티커']]
+                    st.write('유통주식 수:',f'{f:,}' if f else '미확인')
+                    st.write('발행주식 수:',f'{n:,}' if n else '미확인')
+                    st.caption('Yahoo 제공 값, 기준일 미확인. SEC 원문과 대조 필요.')
             if a['분산의심']: st.warning('물량 분산 의심')
             st.write('유형:', '과열' if a['과열'] else '초기 매집 후보' if a['초기매집'] else '추세형 후보')
             if a['관찰가'] is not None:
@@ -367,9 +406,13 @@ if 'report' in st.session_state:
                         if not rows: st.info('조회된 최근 7일 기사 0건 (뉴스 부재 확정 아님)')
                     window=st.radio('기간',['24시간','3일','7일'],index=2,key='window_'+a['티커'],horizontal=True)
                     hours={'24시간':24,'3일':72,'7일':168}[window]
+                    translate=st.checkbox('뉴스 제목 한글 번역 (외부 번역 서비스)',key='translate_'+a['티커'])
                     for r in rows:
                         if r['경과시간']>hours: continue
                         st.write(r['판정']+' | '+r['제목']); st.caption(r['날짜']+' | '+r['출처']+' | '+r['수집원']+' | '+(r['분류'] or '기타'))
+                        if translate:
+                            t=translate_ko(r['제목'])
+                            st.write(t or '번역 미확인 · 영어 원문 참고')
                         if r['주소'].startswith('https://'): st.link_button('기사 원문',r['주소'])
                     st.caption('제목 규칙 기반 분류이며 실제 호재 확정 아님. 동일 제목만 중복 제거. 점수는 최근 7일 전체 기준.')
             st.markdown('**SEC 희석 위험**')
@@ -385,6 +428,6 @@ if 'report' in st.session_state:
                     st.write(f['날짜'],f['유형'],f['탐지']); st.markdown('[SEC 원문 보기]('+f['주소']+')')
             st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
             st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
-        export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V6.1 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v61.csv','text/csv')
+        export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'종합판단':verdict(a,combined(a)),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
+    if export: st.download_button('📥 V7.0 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v70.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
