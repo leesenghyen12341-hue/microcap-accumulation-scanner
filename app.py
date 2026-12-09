@@ -10,8 +10,8 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V22.1 EASY', page_icon='📈', layout='centered')
-st.title('📈 미국 주식 매집 탐지 V22.1 EASY')
+st.set_page_config(page_title='Micro-cap V23.0 EASY', page_icon='📈', layout='centered')
+st.title('📈 미국 주식 매집 탐지 V23.0 EASY')
 st.caption('쉽게 보는 미국 소형주 매집 후보 · 실제 자동 주문 없음')
 page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🔔 자동 감시','🧭 상세 분석·모의투자','🤖 자동 모의투자'], horizontal=False, key='easy_page')
 advanced=st.checkbox('전문가 설정 및 지표 표시',value=False)
@@ -488,57 +488,87 @@ def live_signal(g):
     return {'price':float(c.iloc[-1]),'vwap':vw,'rv':rv,'fresh':fresh,'time':str(d.index[-1]),'strong':bool(fresh and rv is not None and rv>=1.5 and c.iloc[-1]>vw and ob>0),'ob':ob}
 
 def paper_step(state, symbol, signal, candidate, rate):
-    # Forward-only quote simulation; no historical or actual fills.
-    if not signal or not signal['fresh'] or not rate: return
+    if not signal: return '장중 데이터 부족'
+    if not signal['fresh']: return '최근 정규장 데이터 아님 · 대기'
+    if not rate: return '환율 미확인'
     stamp=signal['time']; price=signal['price']; pos=state['positions'].get(symbol)
-    if state['seen'].get(symbol)==stamp: return
+    if state['seen'].get(symbol)==stamp: return '이미 검사한 5분봉'
     state['seen'][symbol]=stamp
     if pos:
         if price<=pos['stop'] or price>=pos['target']:
-            proceeds=price*.997*rate*pos['qty']*.9975
+            reason='손절 기준 도달' if price<=pos['stop'] else '목표가 도달'
+            fill=price*.997; proceeds=fill*rate*pos['qty']*.9975
             state['cash']+=proceeds
-            state['log'].append({'티커':symbol,'구분':'가상 매도','시각':stamp,'수량':pos['qty'],'가격($)':price,'실현손익(원)':round(proceeds-pos['cost'])})
+            state['log'].append({'티커':symbol,'구분':'가상 매도','시각':stamp,'수량':pos['qty'],'가격($)':fill,'실현손익(원)':round(proceeds-pos['cost']),'이유':reason})
             del state['positions'][symbol]
-        return
-    if not candidate or not signal['strong'] or candidate['매집점수']<75 or candidate['과열'] or candidate['분산의심']: return
-    sec=candidate.get('SEC',{}); risk=sec.get('위험점수')
-    if risk is not None and risk>=60: return
+            return reason+' · 가상 매도'
+        return '보유 중 · 손절/목표 미도달'
+    day=pd.Timestamp(stamp).date()
+    pnl=sum(x.get('실현손익(원)') or 0 for x in state['log'] if pd.Timestamp(x['시각']).date()==day)
+    if pnl<=-2000: return '오늘 실현손실 한도 도달 · 신규 매수 중지'
+    if not candidate: return '검색 후보 없음'
+    if candidate['매집점수']<75: return '매집 점수 75점 미만'
+    if candidate['과열'] or candidate['분산의심']: return '과열 또는 분산 위험'
+    risk=candidate.get('SEC',{}).get('위험점수')
+    if risk is not None and risk>=60: return '희석 위험 신호 높음'
+    if signal['rv'] is None: return '비교 거래량 부족'
+    if signal['rv']<1.5: return '거래량 1.5배 미만'
+    if price<=signal['vwap']: return '거래량 가중평균 가격 아래'
+    if not signal['strong']: return '장중 매수 우세 조건 미충족'
     entry=candidate.get('관찰가'); stop=candidate.get('손절가')
-    if not entry or not stop or price<entry or price>entry*1.02: return
+    if not entry or not stop: return '가격 전략 없음'
+    if price<entry: return '관찰 가격 미도달'
+    if price>entry*1.02: return '관찰 가격 2% 초과 · 추격 금지'
     fill=price*1.003
-    if not 0<(fill-stop)/fill<=.10: return
-    qty=int(min(state['cash']/(fill*rate*1.0025),1000/((fill-stop)*rate)))
-    if qty<1 or len(state['positions'])>=3: return
+    if not 0<(fill-stop)/fill<=.10: return '손절 폭 부적합'
+    unit_risk=(fill*1.0025-stop*.997*.9975)*rate
+    qty=int(min(state['cash']/(fill*rate*1.0025),1000/unit_risk))
+    if qty<1: return '가상 현금 또는 위험 예산 부족'
+    if len(state['positions'])>=3: return '최대 3종목 보유 중'
     cost=qty*fill*rate*1.0025; state['cash']-=cost
     state['positions'][symbol]={'qty':qty,'cost':cost,'stop':stop,'target':fill+2*(fill-stop),'entry':fill}
-    state['log'].append({'티커':symbol,'구분':'가상 매수','시각':stamp,'수량':qty,'가격($)':fill,'실현손익(원)':None})
+    state['log'].append({'티커':symbol,'구분':'가상 매수','시각':stamp,'수량':qty,'가격($)':fill,'실현손익(원)':None,'이유':'매집 점수·장중 거래량·VWAP·관찰 가격 충족 (SEC 안전 미확정)'})
+    return '조건 충족 · 가상 매수'
 
 def auto_paper_panel():
     st.header('🤖 자동 모의투자')
-    st.caption('가상 투자금 10만원 · 실제 주문 없음 · SEC 미확인 후보도 전략 실험에 포함될 수 있음')
+    st.caption('가상 투자금 10만원 · 실제 주문 없음 · SEC 미확인 후보도 실험에 포함')
     state=st.session_state.setdefault('v22_paper',{'cash':100000.,'positions':{},'log':[],'seen':{}})
     report=st.session_state.get('report'); candidates={a['티커']:a for a in report[3]} if report else {}
     auto=st.checkbox('5분마다 가상 매매 검사',key='v22_auto')
-    st.caption('종목 찾기에서 먼저 검색하세요. 이 화면 연결 중에만 실행되며 세션 종료 시 기록이 사라질 수 있습니다.')
+    st.caption('먼저 종목 찾기에서 검색하세요. 이 화면 연결 중에만 작동합니다. 기록은 세션 종료 시 사라질 수 있습니다.')
     @st.fragment(run_every=300 if auto else None)
     def panel():
         run=st.button('지금 가상 매매 검사',key='v22_check')
         if run or auto:
             symbols=list(dict.fromkeys(list(state['positions'])+list(candidates)[:5]))
-            rows=[]
+            rows=[]; marks=state.setdefault('marks',{})
             for sym in symbols:
                 try:
-                    sig=live_signal(live_bars(sym)); paper_step(state,sym,sig,candidates.get(sym),FX)
-                    rows.append({'티커':sym,'장중 신호':'매수 우세 관찰' if sig and sig['strong'] else '대기 또는 지연','조회가':money(sig['price']) if sig else '미확인'})
-                except Exception: rows.append({'티커':sym,'장중 신호':'조회 실패'})
-            if rows: st.dataframe(pd.DataFrame(rows),hide_index=True)
-        st.metric('남은 가상 현금',f"{state['cash']:,.0f}원")
-        st.metric('보유 종목',len(state['positions']))
-        st.metric('실현 손익',f"{sum(x['실현손익(원)'] or 0 for x in state['log']):,.0f}원")
-        if state['positions']: st.dataframe(pd.DataFrame([{'티커':k,**v} for k,v in state['positions'].items()]),hide_index=True)
+                    sig=live_signal(live_bars(sym)); reason=paper_step(state,sym,sig,candidates.get(sym),FX)
+                    if sig: marks[sym]=(sig['price'],sig['time'],FX)
+                    rows.append({'종목':sym,'판단 이유':reason,'조회가':money(sig['price']) if sig else '미확인'})
+                except Exception: rows.append({'종목':sym,'판단 이유':'조회 또는 계산 실패'})
+            state['checks']=rows; state['checked_at']=str(pd.Timestamp.now(tz='Asia/Seoul'))
+        marks=state.get('marks',{}); holdings=[]; values=[]
+        for sym,pos in state['positions'].items():
+            mark=marks.get(sym); value=mark[0]*.997*mark[2]*pos['qty']*.9975 if mark and mark[2] else None
+            values.append(value)
+            holdings.append({'종목':sym,'수량':pos['qty'],'매수가':money(pos['entry']),'손절':money(pos['stop']),'목표':money(pos['target']),'평가손익':f"{value-pos['cost']:+,.0f}원" if value is not None else '미확인','가격 기준':mark[1] if mark else '미확인'})
+        total=state['cash']+sum(values) if all(v is not None for v in values) else None
+        closed=[x['실현손익(원)'] for x in state['log'] if x['구분']=='가상 매도']
+        st.metric('총 평가금액 (예상 청산 기준)',f'{total:,.0f}원' if total is not None else '미확인',f'{(total/100000-1)*100:+.2f}%' if total is not None else None)
+        st.write(f"남은 현금: {state['cash']:,.0f}원 · 보유 {len(holdings)}종목")
+        st.write(f'실현 손익: {sum(closed):+,.0f}원 · 청산 {len(closed)}건')
+        st.write(f'승률: {100*sum(x>0 for x in closed)/len(closed):.1f}%' if closed else '승률: 아직 청산 거래 없음')
+        if len(closed)<20: st.caption('표본 부족: 승률로 전략 성능을 판단하기 어렵습니다.')
+        if state.get('checked_at'): st.caption('최근 검사: '+state['checked_at'])
+        if state.get('checks'): st.dataframe(pd.DataFrame(state['checks']),hide_index=True)
+        elif not candidates: st.info('종목 찾기에서 먼저 후보를 검색하세요.')
+        if holdings: st.dataframe(pd.DataFrame(holdings),hide_index=True)
         if state['log']:
-            df=pd.DataFrame(state['log']); st.dataframe(df,hide_index=True); st.download_button('가상 거래 기록 저장',df.to_csv(index=False).encode('utf-8-sig'),'v22_paper.csv',key='v22_csv')
-        st.caption('최근 완료 5분봉 가격으로 가상 체결. 편도 슬리피지 0.3%, 비용 0.25% 가정. 봉 사이 손절·갭·실제 호가 체결 및 보유기간 제한 미반영. 손실 1천원은 목표 위험 예산이며 보장되지 않습니다.')
+            df=pd.DataFrame(state['log']); st.dataframe(df,hide_index=True); st.download_button('가상 거래 기록 저장',df.to_csv(index=False).encode('utf-8-sig'),'v23_paper.csv',key='v22_csv')
+        st.caption('최근 조회 가격으로 평가하며 오래된 가격일 수 있습니다. 편도 슬리피지 0.3%, 비용 0.25% 가정. 일일 실현손실 2천원 도달 시 신규 매수 중지(미실현 손실 제외). 거래당 1천원은 목표 위험 예산이며 갭·지연으로 초과 가능. 실제 호가 및 봉 사이 체결 미반영.')
     panel()
 
 if page=='🤖 자동 모의투자':
@@ -552,7 +582,7 @@ if page=='🔔 자동 감시':
 
 
     # V9: session-scoped watch, no automatic orders.
-    st.subheader('🔔 자동 매집 감시 V22.1 EASY')
+    st.subheader('🔔 자동 매집 감시 V23.0 EASY')
     st.caption('앱이 열린 연결에서만 작동합니다. 일봉 점수는 장중 실시간 신호가 아닙니다. 감시 이력은 현재 세션에만 보관됩니다.')
     prior_report=st.session_state.get('report')
     if st.button('최근 검색 후보를 감시 목록에 추가'):
@@ -627,7 +657,7 @@ if page=='🔔 자동 감시':
     st.divider()
 
     # V10: bounded rotating universe scanner; separate from personal watch.
-    st.subheader('🌐 미국 소형주 순환 자동 검색 V22.1 EASY')
+    st.subheader('🌐 미국 소형주 순환 자동 검색 V23.0 EASY')
     st.caption('한 번에 일부 종목을 검사하고 다음 구간으로 이동합니다. 앱 연결 중에만 실행됩니다. 일봉은 최근 완료 거래일 기준으로 제한합니다.')
     rot_n=st.selectbox('회차별 검색 종목 수',[20,50,100,200,300],index=1,key='rot_n')
     rot_min=st.radio('순환 간격(분)',[5,15,30],index=1,horizontal=True,key='rot_min')
@@ -887,7 +917,7 @@ if 'report' in st.session_state:
                 st.write('박스 폭(%):',a['박스폭(%)'],'ATR(14):',a['ATR'])
                 st.write('최근 봉 윗꼬리(%):',a['윗꼬리비율(%)'])
                 st.markdown("---")
-                st.write('과거 신호 검증 (V22.1 EASY)')
+                st.write('과거 신호 검증 (V23.0 EASY)')
                 with st.container():
                     bt_panel([a['티커']], 'bt_'+a['티커'])
                 if a['관찰가'] is not None:
@@ -954,5 +984,5 @@ if 'report' in st.session_state:
                 st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
                 st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'종합판단':verdict(a,combined(a)),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V22.1 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
+    if export: st.download_button('📥 V23.0 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 및 ATR 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
