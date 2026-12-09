@@ -1,81 +1,136 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
+import yfinance as yf
 
-st.set_page_config(page_title="Micro-cap 매집 스캐너", page_icon="📈", layout="wide")
-st.title("📈 미국 Micro-cap 매집 탐지 스캐너")
-st.caption("CSV 기반 프로토타입 · 실제 투자 신호가 아닌 분석 보조 도구")
+st.set_page_config(page_title="Micro-cap Scanner V2", layout="wide")
+st.title("📈 미국 주식 매집 탐지 V2")
+st.caption("Yahoo Finance 데이터 기반 · 실시간 보장 없음")
 
-st.info("현재 버전은 업로드한 OHLCV 데이터 또는 데모 데이터만 분석합니다. 실시간 전 종목 검색, SEC/뉴스/희석 추적, 증권사 주문 기능은 아직 연결되지 않았습니다.")
+symbols = st.text_area(
+    "검색할 미국 주식 티커",
+    "PDYN,CAPR,APRE,BTAI,NNOX"
+)
 
-uploaded = st.file_uploader("OHLCV CSV 업로드", type=["csv"])
-st.markdown("필수 열: `symbol,date,open,high,low,close,volume`")
+min_score = st.slider("최소 매집 점수", 0, 100, 50)
+max_price = st.number_input("최대 주가($)", 0.1, 100.0, 20.0)
 
-def demo_data():
-    rng = np.random.default_rng(12)
-    frames = []
-    for sym in ["DEMO1", "DEMO2", "DEMO3"]:
-        n = 60
-        close = 1 + np.cumsum(rng.normal(0, 0.018, n))
-        close = np.maximum(close, 0.15)
-        vol = rng.integers(50000, 250000, n).astype(float)
-        vol[-5:] *= 2.2
-        dates = pd.date_range(end=pd.Timestamp.today().normalize(), periods=n)
-        frames.append(pd.DataFrame({
-            "symbol": sym, "date": dates, "open": close*(1+rng.normal(0,.005,n)),
-            "high": close*1.02, "low": close*.98, "close": close, "volume": vol
-        }))
-    return pd.concat(frames, ignore_index=True)
+@st.cache_data(ttl=300)
+def scan(symbol):
+    ticker = yf.Ticker(symbol)
+    df = ticker.history(period="3mo", interval="1d")
 
-if uploaded:
-    raw = pd.read_csv(uploaded)
-else:
-    st.warning("CSV가 없으면 예시 데이터로 화면을 미리 볼 수 있습니다.")
-    raw = demo_data()
+    if len(df) < 21:
+        return None
 
-required = ["symbol","date","open","high","low","close","volume"]
-if not set(required).issubset(raw.columns):
-    st.error("CSV 열 이름을 확인해 주세요. 필수 열: " + ", ".join(required))
-    st.stop()
+    c = df["Close"]
+    v = df["Volume"]
+    h = df["High"]
+    l = df["Low"]
 
-raw["date"] = pd.to_datetime(raw["date"], errors="coerce")
-for c in ["open","high","low","close","volume"]:
-    raw[c] = pd.to_numeric(raw[c], errors="coerce")
-raw = raw.dropna(subset=required).sort_values(["symbol","date"])
+    price = float(c.iloc[-1])
+    if not np.isfinite(price):
+        return None
 
-def score_group(g):
-    g = g.copy()
-    g["dollar_vol"] = g["close"] * g["volume"]
-    g["vol_ratio"] = g["volume"] / g["volume"].rolling(20, min_periods=5).mean()
-    direction = np.sign(g["close"].diff()).fillna(0)
-    g["obv"] = (direction * g["volume"]).cumsum()
-    g["obv_up"] = g["obv"].diff(5) > 0
-    hl = (g["high"] - g["low"]).replace(0, np.nan)
-    mfm = ((g["close"] - g["low"]) - (g["high"] - g["close"])) / hl
-    g["cmf"] = (mfm.fillna(0)*g["volume"]).rolling(20, min_periods=5).sum() / g["volume"].rolling(20, min_periods=5).sum()
-    tp = (g["high"]+g["low"]+g["close"])/3
-    g["vwap"] = (tp*g["volume"]).cumsum()/g["volume"].cumsum()
-    g["above_vwap"] = g["close"] > g["vwap"]
-    g["vol_expand"] = g["vol_ratio"] >= 1.5
-    g["cmf_pos"] = g["cmf"] > 0
-    g["score"] = (g["obv_up"].astype(int)+g["above_vwap"].astype(int)+g["vol_expand"].astype(int)+g["cmf_pos"].astype(int))*25
-    return g
+    obv = (np.sign(c.diff()).fillna(0) * v).cumsum()
+    rvol = v.iloc[-1] / v.shift(1).rolling(20).mean().iloc[-1]
 
-result = pd.concat([score_group(g) for _, g in raw.groupby("symbol")], ignore_index=True)
-latest = result.groupby("symbol", as_index=False).tail(1).copy()
-c1,c2 = st.columns(2)
-with c1:
-    min_score = st.slider("최소 매집 점수", 0, 100, 50, 5)
-with c2:
-    max_price = st.number_input("최대 주가(USD)", min_value=0.01, value=20.0, step=1.0)
-latest = latest[(latest["score"] >= min_score) & (latest["close"] <= max_price)]
-latest = latest.sort_values(["score","vol_ratio"], ascending=False)
-st.subheader("탐지 결과")
-if latest.empty:
-    st.warning("조건에 맞는 종목이 없습니다.")
-else:
-    show = latest[["symbol","date","close","volume","vol_ratio","cmf","above_vwap","obv_up","score"]].copy()
-    show.columns = ["티커","날짜","종가($)","거래량","거래량 비율","CMF","VWAP 위","OBV 상승","매집 점수"]
-    st.dataframe(show, use_container_width=True, hide_index=True)
-    st.download_button("결과 CSV 다운로드", latest.to_csv(index=False).encode("utf-8-sig"), "scanner_results.csv", "text/csv")
-st.caption("점수는 OBV 방향, VWAP 상회, 20일 평균 대비 거래량, CMF 양수 조건을 단순 합산한 참고 지표입니다. 매수 권유가 아닙니다.")
+    spread = (h-l).replace(0, np.nan)
+    mfm = ((c-l)-(h-c))/spread
+    cmf = (mfm.fillna(0)*v).rolling(20).sum()/v.rolling(20).sum()
+
+    obv_up = obv.iloc[-1] > obv.iloc[-6]
+    divergence = obv_up and c.iloc[-1] <= c.iloc[-6]
+    cmf_up = cmf.iloc[-1] > 0.05
+
+    down = v[c.diff() < 0].tail(5)
+    up = v[c.diff() > 0].tail(5)
+    contraction = len(down)>0 and len(up)>0 and down.mean()<up.mean()
+
+    box = c.tail(10).max()/c.tail(10).min() <= 1.15
+
+    score = 0
+    score += 25 if divergence else (15 if obv_up else 0)
+    score += 20 if cmf_up else 0
+    score += 15 if rvol >= 1.5 else 0
+    score += 10 if contraction else 0
+    score += 10 if box else 0
+
+    vwap_ok = None
+    intraday = ticker.history(period="1d", interval="5m", prepost=False)
+
+    if not intraday.empty and intraday["Volume"].sum()>0:
+        tp = (intraday["High"]+intraday["Low"]+intraday["Close"])/3
+        vwap = (tp*intraday["Volume"]).sum()/intraday["Volume"].sum()
+        vwap_ok = bool(intraday["Close"].iloc[-1] > vwap)
+        score += 20 if vwap_ok else 0
+
+    try:
+        info = ticker.info
+        name = info.get("shortName", symbol)
+        cap = info.get("marketCap")
+    except Exception:
+        name = symbol
+        cap = None
+
+    return {
+        "티커": symbol,
+        "회사명": name,
+        "주가($)": round(price, 3),
+        "시가총액($)": cap,
+        "매집 점수": score,
+        "OBV 상승": bool(obv_up),
+        "OBV 괴리": bool(divergence),
+        "CMF": round(float(cmf.iloc[-1]), 3),
+        "RVOL": round(float(rvol), 2),
+        "VWAP 상회": vwap_ok,
+        "데이터 기준": str(df.index[-1]),
+        "희석 위험": "미확인"
+    }
+
+if st.button("🔍 실제 주식 검색", use_container_width=True):
+    tickers = list(dict.fromkeys(
+        s.strip().upper() for s in symbols.split(",") if s.strip()
+    ))[:30]
+
+    results = []
+    failed = []
+    progress = st.progress(0)
+
+    for i, symbol in enumerate(tickers):
+        try:
+            row = scan(symbol)
+            if row is not None:
+                results.append(row)
+            else:
+                failed.append(symbol)
+        except Exception:
+            failed.append(symbol)
+
+        progress.progress((i+1)/len(tickers))
+
+    if results:
+        data = pd.DataFrame(results)
+        data = data[
+            (data["주가($)"] >= 0.1) &
+            (data["주가($)"] <= max_price) &
+            (data["매집 점수"] >= min_score)
+        ]
+        data = data.sort_values("매집 점수", ascending=False)
+
+        st.subheader("매집 탐지 결과")
+        st.dataframe(data, hide_index=True)
+        st.download_button(
+            "검색 결과 다운로드",
+            data.to_csv(index=False).encode("utf-8-sig"),
+            "scanner_v2.csv"
+        )
+        if data.empty:
+            st.warning("필터 조건에 맞는 종목이 없습니다.")
+    else:
+        st.warning("조회된 데이터가 없습니다.")
+
+    if failed:
+        st.warning("조회 실패: " + ", ".join(failed))
+
+st.info("매집 점수는 참고 지표이며 실제 매집 확률이 아닙니다. 시가총액과 희석 위험을 별도로 확인하세요.")
