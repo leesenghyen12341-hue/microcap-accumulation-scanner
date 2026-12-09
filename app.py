@@ -6,8 +6,8 @@ import requests, re, io, time
 from datetime import datetime, timezone
 from html import unescape
 
-st.set_page_config(page_title='Micro-cap V4.1', page_icon='📈', layout='wide')
-st.title('📈 미국 주식 매집 탐지 V4.1')
+st.set_page_config(page_title='Micro-cap V4.2', page_icon='📈', layout='wide')
+st.title('📈 미국 주식 매집 탐지 V4.2')
 st.caption('일봉 기반 매집 후보 + SEC 공시 위험 신호')
 
 @st.cache_data(ttl=3600)
@@ -60,12 +60,12 @@ def cik_map(agent):
 PATTERNS={'ATM':(r'at.the.market offering|at.the.market sales agreement',25),'ELOC':(r'equity line of credit|equity purchase agreement|standby equity purchase',25),'워런트':(r'warrants? to purchase|warrant exercise|warrant inducement',15),'전환증권':(r'convertible notes?|convertible debentures?|convertible preferred',20),'오퍼링':(r'registered direct offering|public offering|private placement|securities purchase agreement',25),'역분할':(r'reverse stock split|reverse share split',10)}
 
 def blank_sec():
-    return {'위험점수':None,'상태':'미검사','공시':[],'키워드':[],'30일공시':0,'90일공시':0,'오류':[],'SEC주소':'https://www.sec.gov/edgar/search/'}
+    return {'위험점수':None,'상태':'미검사','공시':[],'키워드':[],'30일공시':None,'90일공시':None,'오류':[],'SEC주소':'https://www.sec.gov/edgar/search/'}
 
-def sec_scan(symbol,agent):
+def sec_scan(symbol,agent,manual_ciks):
     out=blank_sec(); stage='CIK 목록'
     try:
-        cik=cik_map(agent).get(symbol)
+        cik=manual_ciks.get(symbol) or cik_map(agent).get(symbol)
         if not cik:
             out['상태']='CIK 미확인'; return out
         out['SEC주소']='https://www.sec.gov/edgar/browse/?CIK='+str(int(cik))
@@ -125,6 +125,12 @@ st.subheader('🛡️ SEC 설정')
 use_sec=st.checkbox('SEC 공시 분석 사용',value=True)
 email=st.text_input('SEC 요청용 이메일',type='password').strip()
 agent='PersonalStockResearch '+email
+manual_cik_text=st.text_area('CIK 직접 입력 (선택, 티커=CIK, 한 줄에 하나)',help='SEC 기업 페이지에서 확인한 CIK를 입력하면 기업 목록 조회 없이 공시 목록을 요청합니다.')
+manual_ciks={}
+for line in manual_cik_text.splitlines():
+    m=re.fullmatch(r'\s*([A-Za-z0-9.-]+)\s*=\s*(\d{1,10})\s*',line)
+    if m: manual_ciks[m[1].upper()]=m[2].zfill(10)
+    elif line.strip(): st.warning('CIK 입력 형식 확인: 티커=숫자')
 limit=st.selectbox('SEC 심층 분석 최대 후보 수',[3,5,10],index=1)
 risk_limit=st.slider('제외할 희석 위험 점수',0,100,60,5)
 exclude_risk=st.checkbox('희석 위험 점수 이상 종목 제외',value=True)
@@ -136,7 +142,7 @@ if st.button('SEC 연결 테스트'):
         for url in ['https://www.sec.gov/files/company_tickers.json','https://data.sec.gov/submissions/CIK0000320193.json']:
             try: st.success(f'{url}: HTTP {sec_get(url,agent).status_code}')
             except Exception as e: st.error(str(e))
-if st.button('🔍 V4.1 매집 종목 검색'):
+if st.button('🔍 V4.2 매집 종목 검색'):
     st.session_state.pop('report',None)
     if lo>hi or (use_sec and not valid_email): st.error('가격 범위와 SEC 이메일을 확인하세요.'); st.stop()
     try:
@@ -163,14 +169,20 @@ if st.button('🔍 V4.1 매집 종목 검색'):
             except Exception: failed.append(s)
         progress.progress(min(1.,(start+len(chunk))/len(symbols)))
     candidates.sort(key=lambda a:(a['매집점수'],a['RVOL']),reverse=True)
-    results=[]; checked=0; diagnostics=[]
+    results=[]; checked=0; diagnostics=[]; cik_blocked=None
     with st.spinner('시가총액 및 SEC 확인 중...'):
         for a in candidates:
             s=a['티커']; cap=market_cap(s)
             if (cap is None and not unknown_cap) or (cap is not None and cap>cap_limit*1e6): continue
             a['시가총액($)']=cap
             sec=blank_sec()
-            if use_sec and checked<limit: sec=sec_scan(s,agent); checked+=1
+            if use_sec and checked<limit:
+                if cik_blocked and s not in manual_ciks:
+                    sec['상태']='SEC 조회 실패'; sec['오류']=[cik_blocked]
+                else:
+                    sec=sec_scan(s,agent,manual_ciks); checked+=1
+                    for err in sec['오류']:
+                        if err.startswith('CIK 목록:') and ('HTTP 403' in err or 'HTTP 429' in err): cik_blocked=err
             a['SEC']=sec; risk=sec['위험점수']
             diagnostics.append({'티커':s,'상태':sec['상태'],'오류':' | '.join(sec['오류'])})
             if use_sec and exclude_risk and risk is not None and risk>=risk_limit: continue
@@ -201,12 +213,13 @@ if 'report' in st.session_state:
             else: st.write(f'탐지된 위험 신호: {risk}점')
             st.caption('SEC 상태: '+sec['상태'])
             for err in sec['오류']: st.warning(err)
-            st.write('최근 30일/90일 관련 공시:',sec['30일공시'],sec['90일공시'])
+            st.write('최근 30일/90일 관련 공시:',*[sec[k] if sec[k] is not None else '미확인' for k in ('30일공시','90일공시')])
             st.write('탐지 키워드:',', '.join(sec['키워드']) or '미탐지 또는 미확인')
             with st.expander('SEC 공시 상세'):
                 for f in sec['공시']:
                     st.write(f['날짜'],f['유형'],f['탐지']); st.markdown('[SEC 원문 보기]('+f['주소']+')')
             st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
+            st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V4.1 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v41.csv','text/csv')
+    if export: st.download_button('📥 V4.2 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v42.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. SEC는 최근 90일 관련 공시 중 최대 8건 본문 키워드 검사이며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
