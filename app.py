@@ -8,9 +8,9 @@ from html import unescape
 from urllib.parse import urlparse
 import hashlib
 
-st.set_page_config(page_title='Micro-cap V5.0', page_icon='📈', layout='wide')
-st.title('📈 미국 주식 매집 탐지 V5.0')
-st.caption('초기 매집 후보 + 장중 VWAP + SEC 공시 위험 신호')
+st.set_page_config(page_title='Micro-cap V6.0', page_icon='📈', layout='wide')
+st.title('📈 미국 주식 매집 탐지 V6.0')
+st.caption('초기 매집 + 프리마켓 + 뉴스 후보 + SEC 공시 위험 신호')
 
 @st.cache_data(ttl=3600)
 def universe():
@@ -57,18 +57,39 @@ def analyze(g):
     return {'주가($)':round(float(c.iloc[-1]),4),'매집점수':points,'RVOL':round(float(rv),2),'CMF':round(float(cmf),3),'5일등락률(%)':round(float(ret*100),2),'평균거래대금($)':int((c*v).tail(20).mean()),'분산의심':dist,'초기매집':early,'과열':hot,'분석근거':', '.join(t for ok,_,t in rules if ok),'데이터날짜':str(g.index[-1].date()),'관찰가':round(entry,4) if plan else None,'손절가':round(stop,4) if plan else None,'목표가':round(entry+2*risk,4) if plan else None}
 
 @st.cache_data(ttl=120,show_spinner=False)
-def intraday(symbol, interval):
-    g=yf.Ticker(symbol).history(period='5d',interval=interval,prepost=False,auto_adjust=True,timeout=15)
+def intraday(symbol, interval, session):
+    g=yf.Ticker(symbol).history(period='5d',interval=interval,prepost=True,auto_adjust=True,timeout=15)
+    if g.empty or g.index.tz is None: return None
+    g=g.dropna(subset=['Close','High','Low','Volume']).sort_index().tz_convert('America/New_York')
+    g=g.between_time('04:00','09:30',inclusive='left') if session=='프리마켓' else g.between_time('09:30','16:00',inclusive='left')
     if g.empty: return None
-    g=g.dropna(subset=['Close','High','Low','Volume'])
-    if g.empty: return None
-    if g.index.tz is None: return None
-    g=g.tz_convert('America/New_York')
     g=g[g.index.date==g.index[-1].date()]
-    if g.empty or g.Volume.sum()<=0: return None
-    vw=(((g.High+g.Low+g.Close)/3)*g.Volume).cumsum()/g.Volume.cumsum().replace(0,np.nan)
-    if not np.isfinite(vw.iloc[-1]): return None
-    return {'기준시각(뉴욕)':str(g.index[-1]),'주가':round(float(g.Close.iloc[-1]),4),'VWAP':round(float(vw.iloc[-1]),4),'VWAP상회':bool(g.Close.iloc[-1]>vw.iloc[-1]),'봉수':len(g)}
+    if g.Volume.sum()<=0: return None
+    vw=(((g.High+g.Low+g.Close)/3)*g.Volume).sum()/g.Volume.sum()
+    last=g.index[-1]; step=int(interval[:-1]); start=last.normalize()+pd.Timedelta(hours=4 if session=='프리마켓' else 9,minutes=0 if session=='프리마켓' else 30)
+    expected=max(1,int((last-start).total_seconds()/60/step)+1)
+    prev=g.Volume.iloc[:-1].tail(10).mean()
+    return {'기준':str(last),'한국시간':str(last.tz_convert('Asia/Seoul')),'주가':float(g.Close.iloc[-1]),'VWAP':float(vw),'봉수':len(g),'예상봉수':expected,'거래량배율':float(g.Volume.iloc[-1]/prev) if pd.notna(prev) and prev>0 else None,'구간등락률':float((g.Close.iloc[-1]/g.Open.iloc[0]-1)*100),'경과분':max(0,int((pd.Timestamp.now(tz='UTC')-last).total_seconds()/60))}
+
+NEWS_RULES=[('FDA·임상',r'FDA|clinical trial|phase [123]|topline'),('계약·수주',r'contract|award|purchase order'),('실적·가이던스',r'earnings|guidance|revenue'),('인수합병·제휴',r'acquisition|merger|partnership'),('제품·승인',r'launch|approval|clearance'),('자사주',r'buyback|repurchase')]
+@st.cache_data(ttl=900,show_spinner=False)
+def news_scan(symbol):
+    items=yf.Ticker(symbol).news
+    if not isinstance(items,list): raise ValueError('뉴스 응답 오류')
+    rows=[]
+    for item in items:
+        c=item.get('content') or item
+        title=c.get('title',''); summary=c.get('summary','') or ''
+        date=c.get('pubDate') or c.get('providerPublishTime')
+        try:
+            dt=pd.to_datetime(date,unit='s',utc=True) if isinstance(date,(int,float)) else pd.to_datetime(date,utc=True)
+            if pd.isna(dt) or not 0<=(pd.Timestamp.now(tz='UTC')-dt).total_seconds()<=7*86400: continue
+        except Exception: continue
+        labels=[label for label,pat in NEWS_RULES if re.search(pat,title+' '+summary,re.I)]
+        url=(c.get('canonicalUrl') or {}).get('url') or c.get('link','')
+        provider=c.get('provider') or {}; publisher=provider.get('displayName','') or c.get('publisher','')
+        rows.append({'제목':title,'날짜':str(dt.tz_convert('Asia/Seoul')),'출처':publisher,'분류':', '.join(labels),'주소':url})
+    return rows
 
 def api_key():
     try: return str(st.secrets['SEC_API_KEY']).strip()
@@ -110,6 +131,8 @@ PATTERNS={
     'Warrant':(r'\bwarrants?\b',20),
     'Convertible':(r'convertible (?:notes?|debt|debentures?|preferred|securities)',25),
     'Reverse Split':(r'reverse (?:stock|share) split',15),
+    'Resale':(r'resale of (?:up to |the )?shares|selling stockholders',20),
+    'Dilution':(r'substantial dilution|immediate dilution',15),
 }
 
 def blank_sec():
@@ -146,7 +169,9 @@ def sec_scan(symbol,key,body_limit):
                             m=re.search(pattern,text,re.I)
                             if m:
                                 hits.add(label); signals.add(label)
-                                matches.append(label+': '+text[max(0,m.start()-90):m.end()+110])
+                                matches.append(label+': '+text[max(0,m.start()-180):m.end()+220])
+                        amounts=re.findall(r'(?i)(?:\$[\d,.]+\s*(?:million|billion)?|[\d,]+\s+shares|\d+(?:\.\d+)?\s*%)', ' '.join(matches))
+                        if amounts: matches.append('주변 수치 후보(의미 미검증): '+', '.join(dict.fromkeys(amounts)))
                         detail['탐지']=' | '.join(found+matches) or '본문 키워드 미탐지'
                     except Exception as e:
                         detail['탐지']='본문 조회 실패'; out['오류'].append(str(e))
@@ -157,7 +182,7 @@ def sec_scan(symbol,key,body_limit):
         out['키워드']=sorted(signals)
         out['상태']='부분 확인'
         out['위험점수']=min(100,sum(PATTERNS[x][1] for x in hits)) if hits else None
-        out['오류'].append(f'본문 요청 시도 {bodies}/{eligible}건. 키워드 점수는 확인된 신호의 하한이며 과거·종료 계약도 포함될 수 있습니다. 실제 희석 규모 및 첨부문서 미검증.')
+        out['오류'].append(f'본문 요청 시도 {bodies}/{eligible}건. 키워드 점수는 탐지된 문구의 점수이며 과거·종료 계약도 포함될 수 있습니다. 실제 희석 규모 및 첨부문서 미검증.')
     except Exception as e:
         out['상태']='SEC 조회 실패'; out['오류'].append(str(e))
     return out
@@ -200,10 +225,10 @@ if st.button('SEC 연결 테스트'):
     if not key: st.error('Secrets에 SEC_API_KEY를 등록하세요.')
     else:
         try:
-            d=query_filings('AAPL',key,(datetime.now(timezone.utc).date()-pd.Timedelta(days=90)).isoformat())
+            d=query_filings('AAPL',key,(datetime.now(timezone.utc).date()-pd.Timedelta(days=90)).isoformat(),key_id=hashlib.sha256(key.encode()).hexdigest())
             st.success(f"SEC API 연결 성공: {len(d['filings'])}건 응답")
         except Exception as e: st.error(str(e))
-if st.button('🔍 V5.0 매집 종목 검색'):
+if st.button('🔍 V6.0 매집 종목 검색'):
     st.session_state.pop('report',None)
     if lo>hi or (use_sec and not key): st.error('가격 범위와 SEC API 키을 확인하세요.'); st.stop()
     try:
@@ -259,7 +284,7 @@ if 'report' in st.session_state:
         sec=a['SEC']; risk=sec['위험점수']; cap=a['시가총액($)']
         with st.container(border=True):
             st.subheader(f"{i}. {a['티커']} | {a['매집점수']}점")
-            st.caption(a['회사명']); st.caption('데이터 기준: '+a['데이터날짜'])
+            st.caption(a['회사명']); st.caption({'PDYN':'팰러다인 AI','CAPR':'카프리코 테라퓨틱스','APRE':'아프레아 테라퓨틱스','BTAI':'바이오엑셀 테라퓨틱스','NNOX':'나녹스','ADGM':'아다지오 메디컬 홀딩스'}.get(a['티커'],'한글 회사명 미등록')); st.caption('데이터 기준: '+a['데이터날짜'])
             c1,c2=st.columns(2); c1.metric('주가($)',a['주가($)']); c2.metric('거래량 배율',a['RVOL'])
             st.progress(a['매집점수']/100); st.write('CMF:',a['CMF']); st.write('5일 등락률(%):',a['5일등락률(%)']); st.write('매집 근거:',a['분석근거'])
             st.write('시가총액: '+(f'${cap:,.0f}' if cap is not None else '미확인'))
@@ -268,14 +293,35 @@ if 'report' in st.session_state:
             if a['관찰가'] is not None:
                 st.write('일봉 돌파 관찰가 / 무효화 가격 / 2R 목표($):',a['관찰가'],a['손절가'],a['목표가'])
             else: st.caption('가격 전략 보류: 과열·분산 또는 손절 폭 10% 초과 등')
-            with st.expander('장중 분석 (정규장, 지연 가능)'):
+            with st.expander('장중 분석 (지연 가능)'):
                 interval=st.radio('봉 간격',['5m','15m'],key='interval_'+a['티커'],horizontal=True)
+                session=st.radio('시장 구간',['정규장','프리마켓'],key='session_'+a['티커'],horizontal=True)
                 if st.button('장중 조회',key='intra_'+a['티커']):
                     try:
-                        intr=intraday(a['티커'],interval)
-                        if intr: st.write(intr)
+                        intr=intraday(a['티커'],interval,session)
+                        if intr:
+                            st.caption('한국시간 '+intr['한국시간'])
+                            st.metric('조회 주가($)',round(intr['주가'],4))
+                            st.metric('구간 VWAP($)',round(intr['VWAP'],4),f"{(intr['주가']/intr['VWAP']-1)*100:+.2f}%")
+                            st.write('구간 등락률:',round(intr['구간등락률'],2),'%')
+                            st.write('직전 최대 10봉 대비 거래량 배율:',round(intr['거래량배율'],2) if intr['거래량배율'] is not None else '미확인')
+                            st.write(f"조회 봉수 {intr['봉수']} / 예상 {intr['예상봉수']}")
+                            if intr['봉수']<intr['예상봉수']: st.warning('무거래 구간 또는 데이터 누락 가능: VWAP 신뢰도 주의')
+                            if intr['경과분']>int(interval[:-1])+15: st.warning('과거 봉 또는 지연 데이터입니다. 마지막 봉 시각을 확인하세요.')
                         else: st.warning('장중 데이터 미확인')
                     except Exception: st.warning('장중 조회 실패')
+            with st.expander('최근 7일 뉴스 · 호재 후보'):
+                if st.button('뉴스 조회',key='news_'+a['티커']):
+                    try:
+                        rows=news_scan(a['티커'])
+                        hits=sum(bool(r['분류']) for r in rows)
+                        st.metric('뉴스 주제 점수 (호재 확정 아님)',min(100,hits*20))
+                        st.caption('Yahoo 제공 뉴스 중 키워드 일치 건수 × 20. 악재·중복 기사도 포함 가능. 실시간 및 전체 뉴스 보장 없음.')
+                        if not rows: st.warning('최근 뉴스 미확인')
+                        for r in rows:
+                            st.write(r['제목']); st.caption(r['날짜']+' | '+r['출처']+' | '+(r['분류'] or '기타'))
+                            if r['주소'].startswith('https://'): st.link_button('기사 원문',r['주소'])
+                    except Exception: st.warning('뉴스 조회 실패')
             st.markdown('**SEC 희석 위험**')
             if risk is None: st.warning('희석 위험 미확인')
             elif risk>=60: st.error(f'공시 위험 신호: {risk}점')
@@ -290,5 +336,5 @@ if 'report' in st.session_state:
             st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
             st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V5.0 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v50.csv','text/csv')
+    if export: st.download_button('📥 V6.0 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v60.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
