@@ -10,8 +10,8 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V22.0 EASY', page_icon='📈', layout='centered')
-st.title('📈 미국 주식 매집 탐지 V22.0 EASY')
+st.set_page_config(page_title='Micro-cap V22.1 EASY', page_icon='📈', layout='centered')
+st.title('📈 미국 주식 매집 탐지 V22.1 EASY')
 st.caption('쉽게 보는 미국 소형주 매집 후보 · 실제 자동 주문 없음')
 page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🔔 자동 감시','🧭 상세 분석·모의투자','🤖 자동 모의투자'], horizontal=False, key='easy_page')
 advanced=st.checkbox('전문가 설정 및 지표 표시',value=False)
@@ -552,7 +552,7 @@ if page=='🔔 자동 감시':
 
 
     # V9: session-scoped watch, no automatic orders.
-    st.subheader('🔔 자동 매집 감시 V22.0 EASY')
+    st.subheader('🔔 자동 매집 감시 V22.1 EASY')
     st.caption('앱이 열린 연결에서만 작동합니다. 일봉 점수는 장중 실시간 신호가 아닙니다. 감시 이력은 현재 세션에만 보관됩니다.')
     prior_report=st.session_state.get('report')
     if st.button('최근 검색 후보를 감시 목록에 추가'):
@@ -627,7 +627,7 @@ if page=='🔔 자동 감시':
     st.divider()
 
     # V10: bounded rotating universe scanner; separate from personal watch.
-    st.subheader('🌐 미국 소형주 순환 자동 검색 V22.0 EASY')
+    st.subheader('🌐 미국 소형주 순환 자동 검색 V22.1 EASY')
     st.caption('한 번에 일부 종목을 검사하고 다음 구간으로 이동합니다. 앱 연결 중에만 실행됩니다. 일봉은 최근 완료 거래일 기준으로 제한합니다.')
     rot_n=st.selectbox('회차별 검색 종목 수',[20,50,100,200,300],index=1,key='rot_n')
     rot_min=st.radio('순환 간격(분)',[5,15,30],index=1,horizontal=True,key='rot_min')
@@ -849,8 +849,21 @@ if 'report' in st.session_state:
             elif 'v22_sig_'+a['티커'] in st.session_state: st.caption('장중 데이터 부족 또는 조회 실패')
             if st.button('희석 공시 다시 확인',key='v22_sec_'+a['티커']):
                 if api_key():
-                    a['SEC']=sec_scan(a['티커'],api_key(),body_limit); st.rerun()
-                else: st.warning('SEC API 키 미등록')
+                    with st.spinner('SEC 공시 검사 중... 최대 수 분 소요될 수 있습니다.'):
+                        a['SEC']=sec_scan(a['티커'],api_key(),body_limit)
+                        st.session_state['sec_checked_'+a['티커']]=str(pd.Timestamp.now(tz='Asia/Seoul').strftime('%Y-%m-%d %H:%M:%S'))
+                    st.rerun()
+                else: st.warning('SEC API 키 미등록 · Secrets 설정 확인')
+            checked_at=st.session_state.get('sec_checked_'+a['티커'])
+            if checked_at:
+                st.caption('최근 검사 실행: '+checked_at+' (한국시간 · 캐시 응답 가능)')
+                if sec['상태']=='SEC 조회 실패':
+                    st.error('SEC 조회 실패 · 아래 오류 확인')
+                else:
+                    st.info(f"공시 목록 검사 완료: 관련 공시 {len(sec['공시'])}건 표시 · 일부 본문만 검사")
+                    st.write('위험 키워드:', ', '.join(sec['키워드']) or '검사 범위에서 미탐지 · 안전 확정 아님')
+                for msg in sec['오류']:
+                    st.warning(msg)
             with st.expander('상세 분석 · 뉴스 · SEC · 백테스트', expanded=advanced):
                 st.progress(a['매집점수']/100); st.write('CMF:',a['CMF']); st.write('5일 등락률(%):',a['5일등락률(%)']); st.write('매집 근거:',a['분석근거'])
                 st.write('시가총액: '+money(cap))
@@ -874,7 +887,7 @@ if 'report' in st.session_state:
                 st.write('박스 폭(%):',a['박스폭(%)'],'ATR(14):',a['ATR'])
                 st.write('최근 봉 윗꼬리(%):',a['윗꼬리비율(%)'])
                 st.markdown("---")
-                st.write('과거 신호 검증 (V22.0 EASY)')
+                st.write('과거 신호 검증 (V22.1 EASY)')
                 with st.container():
                     bt_panel([a['티커']], 'bt_'+a['티커'])
                 if a['관찰가'] is not None:
@@ -941,5 +954,5 @@ if 'report' in st.session_state:
                 st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
                 st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'종합판단':verdict(a,combined(a)),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V22.0 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
+    if export: st.download_button('📥 V22.1 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 및 ATR 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
