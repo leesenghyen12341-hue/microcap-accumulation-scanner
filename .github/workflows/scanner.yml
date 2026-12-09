@@ -1,0 +1,26 @@
+name: V26 server scanner
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * 1-5'
+permissions:
+  contents: read
+concurrency:
+  group: v25-scanner
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+      SEC_API_KEY: ${{ secrets.SEC_API_KEY }}
+      ALLOW_UNVERIFIED_PAPER: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas numpy yfinance requests exchange-calendars
+      - run: python worker_v26.py
