@@ -7,9 +7,11 @@ from datetime import datetime, timezone
 from html import unescape
 from urllib.parse import urlparse
 import hashlib
+import xml.etree.ElementTree as ET
+from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V6.0', page_icon='📈', layout='wide')
-st.title('📈 미국 주식 매집 탐지 V6.0')
+st.set_page_config(page_title='Micro-cap V6.1', page_icon='📈', layout='wide')
+st.title('📈 미국 주식 매집 탐지 V6.1')
 st.caption('초기 매집 + 프리마켓 + 뉴스 후보 + SEC 공시 위험 신호')
 
 @st.cache_data(ttl=3600)
@@ -72,24 +74,52 @@ def intraday(symbol, interval, session):
     return {'기준':str(last),'한국시간':str(last.tz_convert('Asia/Seoul')),'주가':float(g.Close.iloc[-1]),'VWAP':float(vw),'봉수':len(g),'예상봉수':expected,'거래량배율':float(g.Volume.iloc[-1]/prev) if pd.notna(prev) and prev>0 else None,'구간등락률':float((g.Close.iloc[-1]/g.Open.iloc[0]-1)*100),'경과분':max(0,int((pd.Timestamp.now(tz='UTC')-last).total_seconds()/60))}
 
 NEWS_RULES=[('FDA·임상',r'FDA|clinical trial|phase [123]|topline'),('계약·수주',r'contract|award|purchase order'),('실적·가이던스',r'earnings|guidance|revenue'),('인수합병·제휴',r'acquisition|merger|partnership'),('제품·승인',r'launch|approval|clearance'),('자사주',r'buyback|repurchase')]
+POS = r'beats? (?:estimates|expectations)|raises? guidance|FDA (?:approves|approval)|receives? (?:FDA )?(?:approval|clearance)|awarded|wins? (?:a |new )?contract|positive (?:topline|results)|successful trial|announces? (?:a )?buyback'
+NEG = r'offering|dilution|reverse (?:stock )?split|bankruptcy|delisting|FDA rejection|fails? to meet|misses? estimates|cuts? guidance|clinical hold|terminat|loss widens'
 @st.cache_data(ttl=900,show_spinner=False)
-def news_scan(symbol):
-    items=yf.Ticker(symbol).news
-    if not isinstance(items,list): raise ValueError('뉴스 응답 오류')
-    rows=[]
-    for item in items:
-        c=item.get('content') or item
-        title=c.get('title',''); summary=c.get('summary','') or ''
-        date=c.get('pubDate') or c.get('providerPublishTime')
+def news_scan(symbol, name):
+    rows=[]; statuses={}; seen=set(); now=pd.Timestamp.now(tz='UTC')
+    def add(title, date, publisher, url, source):
+        if not title or date is None: return
         try:
             dt=pd.to_datetime(date,unit='s',utc=True) if isinstance(date,(int,float)) else pd.to_datetime(date,utc=True)
-            if pd.isna(dt) or not 0<=(pd.Timestamp.now(tz='UTC')-dt).total_seconds()<=7*86400: continue
-        except Exception: continue
-        labels=[label for label,pat in NEWS_RULES if re.search(pat,title+' '+summary,re.I)]
-        url=(c.get('canonicalUrl') or {}).get('url') or c.get('link','')
-        provider=c.get('provider') or {}; publisher=provider.get('displayName','') or c.get('publisher','')
-        rows.append({'제목':title,'날짜':str(dt.tz_convert('Asia/Seoul')),'출처':publisher,'분류':', '.join(labels),'주소':url})
-    return rows
+            age=(now-dt).total_seconds()/3600
+            if pd.isna(dt) or not 0<=age<=168: return
+        except Exception: return
+        norm=re.sub(r'[^a-z0-9]+',' ',title.lower()).strip()
+        if norm in seen: return
+        seen.add(norm)
+        labels=[label for label,pat in NEWS_RULES if re.search(pat,title,re.I)]
+        neg=bool(re.search(NEG,title,re.I)); pos=bool(re.search(POS,title,re.I))
+        tone='악재 후보' if neg and not pos else '혼재·검토' if neg and pos else '호재 후보' if pos else '중립·미분류'
+        rows.append({'제목':title,'날짜':str(dt.tz_convert('Asia/Seoul')),'출처':publisher,'분류':', '.join(labels),'주소':url or '', '수집원':source,'판정':tone,'경과시간':age})
+    try:
+        items=yf.Ticker(symbol).news
+        if not isinstance(items,list): raise ValueError()
+        for item in items:
+            c=item.get('content') or item
+            add(c.get('title',''),c.get('pubDate') or c.get('providerPublishTime'),(c.get('provider') or {}).get('displayName') or c.get('publisher',''),(c.get('canonicalUrl') or {}).get('url') or c.get('link',''),'Yahoo')
+        statuses['Yahoo']='응답 성공' if items else '빈 응답 (누락 가능)'
+    except Exception: statuses['Yahoo']='조회 실패'
+    try:
+        company=re.split(r' - |, Inc|, Ltd',name,flags=re.I)[0].strip()
+        q=f'"{company}" stock when:7d' if company and company!=symbol else f'"{symbol}" stock when:7d'
+        r=requests.get('https://news.google.com/rss/search?q='+quote_plus(q)+'&hl=en-US&gl=US&ceid=US:en',timeout=12)
+        r.raise_for_status(); root=ET.fromstring(r.content)
+        if root.find('channel') is None: raise ValueError()
+        items=root.findall('./channel/item')
+        for item in items:
+            publisher=item.findtext('source',''); title=item.findtext('title','')
+            if publisher and title.endswith(' - '+publisher): title=title[:-len(publisher)-3]
+            add(title,item.findtext('pubDate'),publisher,item.findtext('link',''),'Google RSS')
+        statuses['Google RSS']='응답 성공' if items else '검색 결과 0건'
+    except Exception: statuses['Google RSS']='조회 실패'
+    rows.sort(key=lambda r:r['경과시간'])
+    usable=bool(rows) or any(v in ('응답 성공','검색 결과 0건') for v in statuses.values())
+    return rows,statuses,usable
+
+def news_score(rows):
+    return max(0,min(100, sum((20 if r['경과시간']<=24 else 10 if r['경과시간']<=72 else 5) * (1 if r['판정']=='호재 후보' else -1 if r['판정']=='악재 후보' else 0) for r in rows)))
 
 def api_key():
     try: return str(st.secrets['SEC_API_KEY']).strip()
@@ -228,8 +258,10 @@ if st.button('SEC 연결 테스트'):
             d=query_filings('AAPL',key,(datetime.now(timezone.utc).date()-pd.Timedelta(days=90)).isoformat(),key_id=hashlib.sha256(key.encode()).hexdigest())
             st.success(f"SEC API 연결 성공: {len(d['filings'])}건 응답")
         except Exception as e: st.error(str(e))
-if st.button('🔍 V6.0 매집 종목 검색'):
+if st.button('🔍 V6.1 매집 종목 검색'):
     st.session_state.pop('report',None)
+    for k in list(st.session_state):
+        if k.startswith('news_') and k.endswith('_data'): del st.session_state[k]
     if lo>hi or (use_sec and not key): st.error('가격 범위와 SEC API 키을 확인하세요.'); st.stop()
     try:
         if mode=='미국 시장 자동 검색':
@@ -279,6 +311,17 @@ if 'report' in st.session_state:
         st.dataframe(pd.DataFrame(diagnostics))
     st.subheader('🏆 매집 후보 순위')
     if not results: st.warning('조건에 맞는 후보가 없습니다.')
+    st.caption('뉴스 통합 점수: 매집 80% + 제목 기반 뉴스 20%. 미조회 종목은 별도 표시. 뉴스 진위 및 종목 관련성은 원문 확인 필요.')
+    if st.button('전체 후보 뉴스 조회 및 통합 순위'):
+        with st.spinner('후보별 뉴스 수집 중...'):
+            for a in results:
+                st.session_state['news_'+a['티커']+'_data']=news_scan(a['티커'],a['회사명'])
+    def combined(a):
+        d=st.session_state.get('news_'+a['티커']+'_data')
+        return round(.8*a['매집점수']+.2*news_score(d[0]),1) if d and d[2] else None
+    order=st.radio('정렬 기준',['매집 점수','뉴스 통합 점수'],horizontal=True)
+    if order=='뉴스 통합 점수':
+        results=sorted(results,key=lambda a:(combined(a) is not None,combined(a) or 0,a['매집점수']),reverse=True)
     export=[]
     for i,a in enumerate(results,1):
         sec=a['SEC']; risk=sec['위험점수']; cap=a['시가총액($)']
@@ -311,17 +354,24 @@ if 'report' in st.session_state:
                         else: st.warning('장중 데이터 미확인')
                     except Exception: st.warning('장중 조회 실패')
             with st.expander('최근 7일 뉴스 · 호재 후보'):
+                nk='news_'+a['티커']+'_data'
                 if st.button('뉴스 조회',key='news_'+a['티커']):
-                    try:
-                        rows=news_scan(a['티커'])
-                        hits=sum(bool(r['분류']) for r in rows)
-                        st.metric('뉴스 주제 점수 (호재 확정 아님)',min(100,hits*20))
-                        st.caption('Yahoo 제공 뉴스 중 키워드 일치 건수 × 20. 악재·중복 기사도 포함 가능. 실시간 및 전체 뉴스 보장 없음.')
-                        if not rows: st.warning('최근 뉴스 미확인')
-                        for r in rows:
-                            st.write(r['제목']); st.caption(r['날짜']+' | '+r['출처']+' | '+(r['분류'] or '기타'))
-                            if r['주소'].startswith('https://'): st.link_button('기사 원문',r['주소'])
-                    except Exception: st.warning('뉴스 조회 실패')
+                    st.session_state[nk]=news_scan(a['티커'],a['회사명'])
+                if nk in st.session_state:
+                    rows,statuses,usable=st.session_state[nk]
+                    for source,status in statuses.items(): st.caption(source+': '+status)
+                    if not usable: st.warning('뉴스 미확인: 수집 실패 또는 빈 응답')
+                    else:
+                        st.metric('뉴스 후보 점수',news_score(rows))
+                        st.metric('통합 점수',combined(a))
+                        if not rows: st.info('조회된 최근 7일 기사 0건 (뉴스 부재 확정 아님)')
+                    window=st.radio('기간',['24시간','3일','7일'],index=2,key='window_'+a['티커'],horizontal=True)
+                    hours={'24시간':24,'3일':72,'7일':168}[window]
+                    for r in rows:
+                        if r['경과시간']>hours: continue
+                        st.write(r['판정']+' | '+r['제목']); st.caption(r['날짜']+' | '+r['출처']+' | '+r['수집원']+' | '+(r['분류'] or '기타'))
+                        if r['주소'].startswith('https://'): st.link_button('기사 원문',r['주소'])
+                    st.caption('제목 규칙 기반 분류이며 실제 호재 확정 아님. 동일 제목만 중복 제거. 점수는 최근 7일 전체 기준.')
             st.markdown('**SEC 희석 위험**')
             if risk is None: st.warning('희석 위험 미확인')
             elif risk>=60: st.error(f'공시 위험 신호: {risk}점')
@@ -335,6 +385,6 @@ if 'report' in st.session_state:
                     st.write(f['날짜'],f['유형'],f['탐지']); st.markdown('[SEC 원문 보기]('+f['주소']+')')
             st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
             st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
-        export.append({**{k:v for k,v in a.items() if k!='SEC'},'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V6.0 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v60.csv','text/csv')
+        export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
+    if export: st.download_button('📥 V6.1 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v61.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
