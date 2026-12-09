@@ -10,8 +10,8 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V25.1 EASY', page_icon='📈', layout='centered')
-st.title('📈 미국 주식 매집 탐지 V25.1 EASY')
+st.set_page_config(page_title='Micro-cap V26.0 EASY', page_icon='📈', layout='centered')
+st.title('📈 미국 주식 매집 탐지 V26.0 EASY')
 st.caption('쉽게 보는 미국 소형주 매집 후보 · 실제 자동 주문 없음')
 page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🔔 자동 감시','🧭 상세 분석·모의투자','🤖 자동 모의투자','⚡ 호재 찾기','🛡️ 희석 정밀 확인','💾 저장·서버 설정'], horizontal=False, key='easy_page')
 advanced=st.checkbox('전문가 설정 및 지표 표시',value=False)
@@ -550,14 +550,14 @@ def auto_paper_panel():
     report=st.session_state.get('report'); candidates={a['티커']:a for a in report[3]} if report else {}
     sessions=st.multiselect('모의투자 거래시간',['프리마켓','정규장','애프터마켓'],default=['프리마켓','정규장','애프터마켓'])
     auto= st.checkbox('5분마다 가상 매매 검사',key='v22_auto')
-    st.caption('매 검사 시 20종목 순환 검색. 앱 연결 중에만 실행. 외부 저장소 설정 시 자동 저장·복구. 여러 세션 동시 실행 금지.')
+    st.caption('매 검사 시 최대 100종목 순환 검색. 앱 연결 중에만 실행. 외부 저장소 설정 시 자동 저장·복구. 여러 세션 동시 실행 금지.')
     @st.fragment(run_every=300 if auto else None)
     def panel():
         run=st.button('지금 가상 매매 검사',key='v22_check')
         if run or auto:
             pool=st.session_state.setdefault('v251_pool',{})
             try:
-                u=universe(); cursor=state.get('scan_cursor',0)%len(u); batch=u.iloc[cursor:cursor+20]; data=prices(tuple(batch.symbol)); now=pd.Timestamp.now(tz='America/New_York')
+                u=universe(); cursor=state.get('scan_cursor',0)%len(u); batch=u.iloc[cursor:cursor+100]; data=prices(tuple(batch.symbol)); now=pd.Timestamp.now(tz='America/New_York')
                 for sym in batch.symbol:
                     try:
                         g=data[sym] if isinstance(data.columns,pd.MultiIndex) else data
@@ -597,7 +597,8 @@ def auto_paper_panel():
         if len(closed)<20: st.caption('표본 부족: 승률로 전략 성능을 판단하기 어렵습니다.')
         if state.get('checked_at'): st.caption('최근 검사: '+state['checked_at'])
         if state.get('checks'): st.dataframe(pd.DataFrame(state['checks']),hide_index=True)
-        elif not candidates: st.info('지금 가상 매매 검사 버튼으로 자동 검색을 시작하세요.')
+        elif state.get("checked_at"): st.info("검색 완료 · 조건에 맞는 후보 없음")
+        else: st.info("지금 가상 매매 검사 버튼으로 자동 검색을 시작하세요.")
         if holdings: st.dataframe(pd.DataFrame(holdings),hide_index=True)
         if state['log']:
             df=pd.DataFrame(state['log']); st.dataframe(df,hide_index=True); st.download_button('가상 거래 기록 저장',df.to_csv(index=False).encode('utf-8-sig'),'v23_paper.csv',key='v22_csv')
@@ -691,7 +692,7 @@ def extra_panel():
                 r.raise_for_status(); rows=r.json()
                 if not rows: st.info('서버 실행 기록 없음')
                 else:
-                    s=rows[0]['payload']; st.write('최근 서버 실행:',s.get('heartbeat')); st.write('정규장:',s.get('market_open')); st.write('검색 위치:',s.get('cursor')); st.write('가상 현금:',s.get('cash'))
+                    s=rows[0]['payload']; st.write('최근 서버 실행:',s.get('heartbeat')); st.write('거래시간:',s.get('session', '미확인')); st.write('검색 위치:',s.get('cursor')); st.write('가상 현금:',s.get('cash'))
                     st.dataframe(pd.DataFrame(list(s.get('candidates',{}).values())))
                     st.dataframe(pd.DataFrame(s.get('checks',[])))
                     st.dataframe(pd.DataFrame(s.get('log',[])))
@@ -713,7 +714,7 @@ if page=='🔔 자동 감시':
 
 
     # V9: session-scoped watch, no automatic orders.
-    st.subheader('🔔 자동 매집 감시 V25.1 EASY')
+    st.subheader('🔔 자동 매집 감시 V26.0 EASY')
     st.caption('앱이 열린 연결에서만 작동합니다. 일봉 점수는 장중 실시간 신호가 아닙니다. 감시 이력은 현재 세션에만 보관됩니다.')
     prior_report=st.session_state.get('report')
     if st.button('최근 검색 후보를 감시 목록에 추가'):
@@ -788,7 +789,7 @@ if page=='🔔 자동 감시':
     st.divider()
 
     # V10: bounded rotating universe scanner; separate from personal watch.
-    st.subheader('🌐 미국 소형주 순환 자동 검색 V25.1 EASY')
+    st.subheader('🌐 미국 소형주 순환 자동 검색 V26.0 EASY')
     st.caption('한 번에 일부 종목을 검사하고 다음 구간으로 이동합니다. 앱 연결 중에만 실행됩니다. 일봉은 최근 완료 거래일 기준으로 제한합니다.')
     rot_n=st.selectbox('회차별 검색 종목 수',[20,50,100,200,300],index=1,key='rot_n')
     rot_min=st.radio('순환 간격(분)',[5,15,30],index=1,horizontal=True,key='rot_min')
@@ -1048,7 +1049,7 @@ if 'report' in st.session_state:
                 st.write('박스 폭(%):',a['박스폭(%)'],'ATR(14):',a['ATR'])
                 st.write('최근 봉 윗꼬리(%):',a['윗꼬리비율(%)'])
                 st.markdown("---")
-                st.write('과거 신호 검증 (V25.1 EASY)')
+                st.write('과거 신호 검증 (V26.0 EASY)')
                 with st.container():
                     bt_panel([a['티커']], 'bt_'+a['티커'])
                 if a['관찰가'] is not None:
@@ -1115,5 +1116,5 @@ if 'report' in st.session_state:
                 st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
                 st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'종합판단':verdict(a,combined(a)),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V25.1 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
+    if export: st.download_button('📥 V26.0 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 및 ATR 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
