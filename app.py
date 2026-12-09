@@ -10,8 +10,8 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V24.0 EASY', page_icon='📈', layout='centered')
-st.title('📈 미국 주식 매집 탐지 V24.0 EASY')
+st.set_page_config(page_title='Micro-cap V25.1 EASY', page_icon='📈', layout='centered')
+st.title('📈 미국 주식 매집 탐지 V25.1 EASY')
 st.caption('쉽게 보는 미국 소형주 매집 후보 · 실제 자동 주문 없음')
 page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🔔 자동 감시','🧭 상세 분석·모의투자','🤖 자동 모의투자','⚡ 호재 찾기','🛡️ 희석 정밀 확인','💾 저장·서버 설정'], horizontal=False, key='easy_page')
 advanced=st.checkbox('전문가 설정 및 지표 표시',value=False)
@@ -470,26 +470,32 @@ def elite_panel():
 
 @st.cache_data(ttl=60,show_spinner=False)
 def live_bars(symbol):
-    g=yf.Ticker(symbol).history(period='5d',interval='5m',prepost=False,auto_adjust=False,timeout=15)
+    g=yf.Ticker(symbol).history(period='10d',interval='5m',prepost=True,auto_adjust=False,timeout=15)
     if g.empty or g.index.tz is None: return pd.DataFrame()
     g=g.tz_convert('America/New_York').sort_index().dropna(subset=['Open','High','Low','Close','Volume'])
-    return g.between_time('09:30','16:00',inclusive='left').loc[lambda x:x.index+pd.Timedelta(minutes=5)<=pd.Timestamp.now(tz='UTC')]
+    return g.between_time('04:00','20:00',inclusive='left').loc[lambda x:x.index+pd.Timedelta(minutes=5)<=pd.Timestamp.now(tz='UTC')]
+
+def session_label(t):
+    m=t.hour*60+t.minute
+    return '프리마켓' if 240<=m<570 else '정규장' if 570<=m<960 else '애프터마켓' if 960<=m<1200 else '장외'
 
 def live_signal(g):
     if g.empty: return None
-    d=g[g.index.date==g.index[-1].date()]; c=d.Close; v=d.Volume
+    last=g.index[-1]; session=session_label(last); now=pd.Timestamp.now(tz='America/New_York')
+    d=g[(g.index.date==last.date()) & (g.index.map(session_label)==session)]; c=d.Close; v=d.Volume
     if len(d)<6 or v.sum()<=0: return None
     vw=float((((d.High+d.Low+c)/3)*v).sum()/v.sum())
-    prev=g[(g.index.date<d.index[-1].date()) & (g.index.time==d.index[-1].time())].Volume
+    prev=g[(g.index.date<last.date()) & (g.index.time==last.time())].Volume
     rv=float(v.iloc[-1]/prev.mean()) if len(prev)>=2 and prev.mean()>0 else None
     ob=float((np.sign(c.diff()).fillna(0)*v).tail(5).sum())
-    age=(pd.Timestamp.now(tz='UTC')-d.index[-1]).total_seconds()/60
-    fresh=bool(5<=age<=15 and d.index[-1].date()==pd.Timestamp.now(tz='America/New_York').date())
-    return {'price':float(c.iloc[-1]),'vwap':vw,'rv':rv,'fresh':fresh,'time':str(d.index[-1]),'strong':bool(fresh and rv is not None and rv>=1.5 and c.iloc[-1]>vw and ob>0),'ob':ob}
+    age=(now-last).total_seconds()/60
+    fresh=bool(5<=age<=15 and last.date()==now.date() and now.weekday()<5 and session==session_label(now) and session!='장외' and v.iloc[-1]>0)
+    threshold=1.5 if session=='정규장' else 2.0
+    return {'price':float(c.iloc[-1]),'vwap':vw,'rv':rv,'fresh':fresh,'time':str(last),'session':session,'threshold':threshold,'strong':bool(fresh and rv is not None and rv>=threshold and c.iloc[-1]>vw and ob>0),'ob':ob}
 
 def paper_step(state, symbol, signal, candidate, rate):
     if not signal: return '장중 데이터 부족'
-    if not signal['fresh']: return '최근 정규장 데이터 아님 · 대기'
+    if not signal['fresh']: return '최신 거래시간 데이터 부족 · 대기'
     if not rate: return '환율 미확인'
     stamp=signal['time']; price=signal['price']; pos=state['positions'].get(symbol)
     if state['seen'].get(symbol)==stamp: return '이미 검사한 5분봉'
@@ -512,7 +518,7 @@ def paper_step(state, symbol, signal, candidate, rate):
     risk=candidate.get('SEC',{}).get('위험점수')
     if risk is not None and risk>=60: return '희석 위험 신호 높음'
     if signal['rv'] is None: return '비교 거래량 부족'
-    if signal['rv']<1.5: return '거래량 1.5배 미만'
+    if signal['rv']<signal.get('threshold',1.5): return '거래량 기준 미달'
     if price<=signal['vwap']: return '거래량 가중평균 가격 아래'
     if not signal['strong']: return '장중 매수 우세 조건 미충족'
     entry=candidate.get('관찰가'); stop=candidate.get('손절가')
@@ -534,22 +540,49 @@ def auto_paper_panel():
     st.header('🤖 자동 모의투자')
     st.caption('가상 투자금 10만원 · 실제 주문 없음 · SEC 미확인 후보도 실험에 포함')
     state=st.session_state.setdefault('v22_paper',{'cash':100000.,'positions':{},'log':[],'seen':{}})
+    if 'v251_loaded' not in st.session_state:
+        try:
+            if storage_config():
+                rows=cloud_state('GET')
+                if rows: state=rows[0]['payload']; st.session_state['v22_paper']=state
+            st.session_state['v251_loaded']=True
+        except Exception: st.warning('자동 복구 실패 · 자동 저장 중지')
     report=st.session_state.get('report'); candidates={a['티커']:a for a in report[3]} if report else {}
-    auto=st.checkbox('5분마다 가상 매매 검사',key='v22_auto')
-    st.caption('먼저 종목 찾기에서 검색하세요. 이 화면 연결 중에만 작동합니다. 기록은 세션 종료 시 사라질 수 있습니다.')
+    sessions=st.multiselect('모의투자 거래시간',['프리마켓','정규장','애프터마켓'],default=['프리마켓','정규장','애프터마켓'])
+    auto= st.checkbox('5분마다 가상 매매 검사',key='v22_auto')
+    st.caption('매 검사 시 20종목 순환 검색. 앱 연결 중에만 실행. 외부 저장소 설정 시 자동 저장·복구. 여러 세션 동시 실행 금지.')
     @st.fragment(run_every=300 if auto else None)
     def panel():
         run=st.button('지금 가상 매매 검사',key='v22_check')
         if run or auto:
-            symbols=list(dict.fromkeys(list(state['positions'])+list(candidates)[:5]))
+            pool=st.session_state.setdefault('v251_pool',{})
+            try:
+                u=universe(); cursor=state.get('scan_cursor',0)%len(u); batch=u.iloc[cursor:cursor+20]; data=prices(tuple(batch.symbol)); now=pd.Timestamp.now(tz='America/New_York')
+                for sym in batch.symbol:
+                    try:
+                        g=data[sym] if isinstance(data.columns,pd.MultiIndex) else data
+                        a=analyze(g[g.index.date<now.date()]); pool.pop(sym,None)
+                        if a and .1<=a['주가($)']<=20 and a['평균거래대금($)']>=100000 and a['매집점수']>=60:
+                            cap=market_cap(sym)
+                            if cap and cap<=300e6: pool[sym]=dict(a,티커=sym,scan_at=time.time())
+                    except Exception: continue
+                state['scan_cursor']=(cursor+len(batch))%len(u)
+                st.caption(f'자동 검색 {cursor+1}~{cursor+len(batch)} / {len(u)}')
+            except Exception: st.warning('자동 검색 실패 · 기존 후보 사용')
+            pool={k:v for k,v in pool.items() if time.time()-v['scan_at']<86400}; st.session_state['v251_pool']=pool
+            candidates.update(pool)
+            symbols=list(dict.fromkeys(list(state['positions'])+sorted(candidates,key=lambda k:candidates[k]['매집점수'],reverse=True)[:5]))
             rows=[]; marks=state.setdefault('marks',{})
             for sym in symbols:
                 try:
-                    sig=live_signal(live_bars(sym)); reason=paper_step(state,sym,sig,candidates.get(sym),FX)
+                    sig=live_signal(live_bars(sym)); reason=paper_step(state,sym,sig,candidates.get(sym),FX) if not sig or sig['session'] in sessions or sym in state['positions'] else '선택하지 않은 거래시간 · 대기'
                     if sig: marks[sym]=(sig['price'],sig['time'],FX)
                     rows.append({'종목':sym,'판단 이유':reason,'조회가':money(sig['price']) if sig else '미확인'})
                 except Exception: rows.append({'종목':sym,'판단 이유':'조회 또는 계산 실패'})
             state['checks']=rows; state['checked_at']=str(pd.Timestamp.now(tz='Asia/Seoul'))
+            if storage_config() and st.session_state.get('v251_loaded'):
+                try: cloud_state('POST',{'id':'paper','payload':state}); st.success('자동 저장 성공')
+                except Exception: st.warning('자동 저장 실패')
         marks=state.get('marks',{}); holdings=[]; values=[]
         for sym,pos in state['positions'].items():
             mark=marks.get(sym); value=mark[0]*.997*mark[2]*pos['qty']*.9975 if mark and mark[2] else None
@@ -564,7 +597,7 @@ def auto_paper_panel():
         if len(closed)<20: st.caption('표본 부족: 승률로 전략 성능을 판단하기 어렵습니다.')
         if state.get('checked_at'): st.caption('최근 검사: '+state['checked_at'])
         if state.get('checks'): st.dataframe(pd.DataFrame(state['checks']),hide_index=True)
-        elif not candidates: st.info('종목 찾기에서 먼저 후보를 검색하세요.')
+        elif not candidates: st.info('지금 가상 매매 검사 버튼으로 자동 검색을 시작하세요.')
         if holdings: st.dataframe(pd.DataFrame(holdings),hide_index=True)
         if state['log']:
             df=pd.DataFrame(state['log']); st.dataframe(df,hide_index=True); st.download_button('가상 거래 기록 저장',df.to_csv(index=False).encode('utf-8-sig'),'v23_paper.csv',key='v22_csv')
@@ -582,6 +615,7 @@ def cloud_state(method, payload=None):
     if not cfg: raise RuntimeError('저장소 설정 필요')
     url,key=cfg
     headers={'apikey':key,'Authorization':'Bearer '+key,'Content-Type':'application/json','Prefer':'resolution=merge-duplicates,return=minimal'}
+    if key.startswith('sb_secret_'): headers.pop('Authorization',None)
     r=requests.request(method,url+'/rest/v1/scanner_state',headers=headers,params={'id':'eq.paper'} if method=='GET' else {'on_conflict':'id'},json=payload,timeout=15)
     if not r.ok: raise RuntimeError('저장소 HTTP '+str(r.status_code))
     return r.json() if method=='GET' else None
@@ -647,7 +681,22 @@ def extra_panel():
         st.code('create table public.scanner_state (id text primary key, payload jsonb not null);\nalter table public.scanner_state enable row level security;',language='sql')
         st.caption('Supabase SQL Editor에서 1회 실행. 서버 전용 service_role 키는 Secrets에만 저장. 공개 앱에는 연결하지 마세요.')
         st.code('SUPABASE_URL = "https://YOUR_PROJECT.supabase.co"\nSUPABASE_KEY = "YOUR_SERVER_KEY"',language='toml')
-        st.write('24시간 감시: 현재 미연결. 앱을 닫으면 기존 세션 감시는 중단될 수 있습니다.')
+        st.subheader('독립 서버 상태 (읽기 전용)')
+        if st.button('서버 기록 조회'):
+            try:
+                url,key=storage_config()
+                headers={'apikey':key}
+                if not key.startswith('sb_secret_'): headers['Authorization']='Bearer '+key
+                r=requests.get(url+'/rest/v1/scanner_state',headers=headers,params={'id':'eq.server_v25'},timeout=15)
+                r.raise_for_status(); rows=r.json()
+                if not rows: st.info('서버 실행 기록 없음')
+                else:
+                    s=rows[0]['payload']; st.write('최근 서버 실행:',s.get('heartbeat')); st.write('정규장:',s.get('market_open')); st.write('검색 위치:',s.get('cursor')); st.write('가상 현금:',s.get('cash'))
+                    st.dataframe(pd.DataFrame(list(s.get('candidates',{}).values())))
+                    st.dataframe(pd.DataFrame(s.get('checks',[])))
+                    st.dataframe(pd.DataFrame(s.get('log',[])))
+            except Exception: st.error('서버 기록 조회 실패')
+        st.caption('독립 서버는 GitHub Actions 별도 설정 필요. 실행 간격은 보장되지 않으며 기존 모의계좌와 분리됩니다.')
 
 if page in ('⚡ 호재 찾기','🛡️ 희석 정밀 확인','💾 저장·서버 설정'):
     extra_panel()
@@ -664,7 +713,7 @@ if page=='🔔 자동 감시':
 
 
     # V9: session-scoped watch, no automatic orders.
-    st.subheader('🔔 자동 매집 감시 V24.0 EASY')
+    st.subheader('🔔 자동 매집 감시 V25.1 EASY')
     st.caption('앱이 열린 연결에서만 작동합니다. 일봉 점수는 장중 실시간 신호가 아닙니다. 감시 이력은 현재 세션에만 보관됩니다.')
     prior_report=st.session_state.get('report')
     if st.button('최근 검색 후보를 감시 목록에 추가'):
@@ -739,7 +788,7 @@ if page=='🔔 자동 감시':
     st.divider()
 
     # V10: bounded rotating universe scanner; separate from personal watch.
-    st.subheader('🌐 미국 소형주 순환 자동 검색 V24.0 EASY')
+    st.subheader('🌐 미국 소형주 순환 자동 검색 V25.1 EASY')
     st.caption('한 번에 일부 종목을 검사하고 다음 구간으로 이동합니다. 앱 연결 중에만 실행됩니다. 일봉은 최근 완료 거래일 기준으로 제한합니다.')
     rot_n=st.selectbox('회차별 검색 종목 수',[20,50,100,200,300],index=1,key='rot_n')
     rot_min=st.radio('순환 간격(분)',[5,15,30],index=1,horizontal=True,key='rot_min')
@@ -999,7 +1048,7 @@ if 'report' in st.session_state:
                 st.write('박스 폭(%):',a['박스폭(%)'],'ATR(14):',a['ATR'])
                 st.write('최근 봉 윗꼬리(%):',a['윗꼬리비율(%)'])
                 st.markdown("---")
-                st.write('과거 신호 검증 (V24.0 EASY)')
+                st.write('과거 신호 검증 (V25.1 EASY)')
                 with st.container():
                     bt_panel([a['티커']], 'bt_'+a['티커'])
                 if a['관찰가'] is not None:
@@ -1066,5 +1115,5 @@ if 'report' in st.session_state:
                 st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
                 st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'종합판단':verdict(a,combined(a)),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V24.0 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
+    if export: st.download_button('📥 V25.1 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 및 ATR 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
