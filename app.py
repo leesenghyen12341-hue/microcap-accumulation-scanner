@@ -10,8 +10,8 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V8.0', page_icon='📈', layout='wide')
-st.title('📈 미국 주식 매집 탐지 V8.0')
+st.set_page_config(page_title='Micro-cap V8.1', page_icon='📈', layout='wide')
+st.title('📈 미국 주식 매집 탐지 V8.1')
 st.caption('초기 매집 + 프리마켓 + 뉴스 후보 + SEC 공시 위험 신호')
 
 KOREAN_NAMES={'PDYN':'팰러다인 AI','CAPR':'카프리코 테라퓨틱스','APRE':'아프레아 테라퓨틱스','BTAI':'바이오엑셀 테라퓨틱스','NNOX':'나녹스','ADGM':'아다지오 메디컬 홀딩스','ACNT':'어센트 인더스트리스'}
@@ -98,17 +98,85 @@ def analyze(g):
     return {'주가($)':round(float(c.iloc[-1]),4),'매집점수':points,'RVOL':round(float(rv),2),'CMF':round(float(cmf),3),'5일등락률(%)':round(float(ret*100),2),'평균거래대금($)':int((c*v).tail(20).mean()),'분산의심':dist,'분산점수':min(100,30*int(not ob)+25*int(cmf<-.05)+25*int(daily<-.05 and rv>2)+20*int(wick>.5 and rv>1.5)),'초기매집':early,'과열':hot,'분석근거':', '.join(t for ok,_,t in rules if ok)+(' / OBV 괴리' if divergence else '')+(' / 하락일 거래량 약세' if pullback else ''),'데이터날짜':str(g.index[-1].date()),'관찰가':round(entry,4) if plan else None,'손절가':round(stop,4) if plan else None,'목표가':round(entry+2*risk,4) if plan else None,'단계':stage,'박스상단':round(top,4),'박스하단':round(bottom,4),'박스폭(%)':round(width*100,2),'ATR':round(float(atr),4),'윗꼬리비율(%)':round(wick*100,2),'일거래량':int(v.iloc[-1]),'OBV괴리':divergence,'하락거래량약세':pullback}
 
 @st.cache_data(ttl=3600,show_spinner=False)
-def backtest(symbol):
-    g=yf.Ticker(symbol).history(period='1y',auto_adjust=True,timeout=20).dropna(subset=['Open','High','Low','Close','Volume']).sort_index()
-    trades=[]; i=25
-    while i+3<len(g):
+def bt_history(symbol, period):
+    g=yf.Ticker(symbol).history(period=period,auto_adjust=True,timeout=20)
+    return g.dropna(subset=['Open','High','Low','Close','Volume']).sort_index()
+
+def simulate(g, score, days, stop_pct, target_pct, cost, slip, mode, atr_mode, start, end):
+    trades=[]; i=max(25,start); signals=0
+    while i+days<end:
         a=analyze(g.iloc[:i+1])
-        if a and a['초기매집'] and a['매집점수']>=75:
-            entry=float(g.Open.iloc[i+1]); exit=float(g.Close.iloc[i+3])
-            if entry>0: trades.append({'신호일':str(g.index[i].date()),'수익률(%)':100*(exit/entry-1-.005)})
-            i+=3
-        else: i+=1
-    return trades
+        if not a or a['매집점수']<score or a['과열'] or a['분산의심'] or (mode=='초기 매집만' and not a['초기매집']):
+            i+=1; continue
+        signals+=1
+        entry=float(g.Open.iloc[i+1])*(1+slip/100)
+        if entry<=0: i+=1; continue
+        distance=1.5*a['ATR'] if atr_mode else entry*stop_pct/100
+        stop=entry-distance; target=entry+entry*target_pct/100
+        if stop<=0 or distance<=0: i+=1; continue
+        j=i+days; exit_price=float(g.Close.iloc[j]); reason='기간 종료'
+        for k in range(i+1,i+days+1):
+            o,h,l=map(float,[g.Open.iloc[k],g.High.iloc[k],g.Low.iloc[k]])
+            if o<=stop: exit_price=o; reason='갭 손절'
+            elif o>=target: exit_price=target; reason='익절'
+            elif l<=stop: exit_price=stop; reason='손절'
+            elif h>=target: exit_price=target; reason='익절'
+            else: continue
+            j=k; break
+        r=100*(exit_price*(1-slip/100)/entry-1)-cost
+        trades.append({'신호일':str(g.index[i].date()),'진입일':str(g.index[i+1].date()),'청산일':str(g.index[j].date()),'진입가':round(entry,4),'청산가':round(exit_price*(1-slip/100),4),'청산사유':reason,'수익률(%)':r})
+        i=j
+    return trades,signals
+
+def bt_stats(trades):
+    if not trades: return {'거래수':0,'승률(%)':None,'평균(%)':None,'누적(%)':None,'MDD(%)':None,'최대연속손실':None}
+    r=np.array([t['수익률(%)'] for t in trades]); equity=np.r_[1.,np.cumprod(np.maximum(0,1+r/100))]; dd=1-equity/np.maximum.accumulate(equity)
+    streak=longest=0
+    for x in r:
+        streak=streak+1 if x<0 else 0; longest=max(longest,streak)
+    return {'거래수':len(r),'승률(%)':round(100*(r>0).mean(),2),'평균(%)':round(r.mean(),2),'누적(%)':round(100*(equity[-1]-1),2),'MDD(%)':round(100*dd.max(),2),'최대연속손실':longest}
+
+def bt_panel(symbols, prefix):
+    with st.form(prefix+'_form'):
+        period=st.selectbox('검증 기간',['6mo','1y','2y'],index=1)
+        score=st.slider('최소 매집 점수',50,95,70,5)
+        mode=st.radio('매집 유형',['초기 매집만','전체 점수 충족 후보'],index=1)
+        days=st.selectbox('최대 보유 거래일',[1,3,5],index=1)
+        atr_mode=st.checkbox('ATR 1.5배 손절 사용')
+        stop=st.slider('고정 손절 (%)',2,15,5)
+        target=st.slider('익절 (%)',4,30,10)
+        cost=st.number_input('왕복 거래비용 (%)',0.,5.,0.5,0.1)
+        slip=st.number_input('편도 슬리피지 (%)',0.,5.,0.3,0.1)
+        compare=st.checkbox('60·70·80점 비교 (앞 70% 구간)')
+        run=st.form_submit_button('백테스트 실행')
+    if run:
+        output=[]; details=[]; comparisons=[]; errors=[]
+        for symbol in symbols:
+            try:
+                g=bt_history(symbol,period)
+                if len(g)<50: raise ValueError('일봉 데이터 부족')
+                split=int(len(g)*.7)
+                for label,start,end in [('앞 70% 검증',25,split),('뒤 30% 평가',split,len(g))]:
+                    t,n=simulate(g,score,days,stop,target,cost,slip,mode,atr_mode,start,end)
+                    output.append({'티커':symbol,'구간':label,'신호수':n,**bt_stats(t)})
+                    details.extend({'티커':symbol,'구간':label,**x} for x in t)
+                if compare:
+                    for threshold in [60,70,80]:
+                        t,n=simulate(g,threshold,days,stop,target,cost,slip,mode,atr_mode,25,split)
+                        comparisons.append({'티커':symbol,'점수기준':threshold,**bt_stats(t)})
+            except Exception as e: errors.append(symbol+': '+type(e).__name__+' '+str(e)[:100])
+        st.session_state[prefix+'_result']=(output,details,comparisons,errors)
+    if prefix+'_result' in st.session_state:
+        output,details,comparisons,errors=st.session_state[prefix+'_result']
+        if output:
+            st.dataframe(pd.DataFrame(output),hide_index=True)
+            if any(x['거래수']<20 for x in output): st.warning('일부 구간 거래 20건 미만: 승률 신뢰도 부족. 0건은 성과 미확인.')
+        if comparisons: st.write('앞 70% 점수 비교'); st.dataframe(pd.DataFrame(comparisons),hide_index=True)
+        if details:
+            df=pd.DataFrame(details); st.dataframe(df,hide_index=True)
+            st.download_button('백테스트 거래 CSV',df.to_csv(index=False).encode('utf-8-sig'),prefix+'.csv','text/csv',key=prefix+'_csv')
+        for e in errors: st.warning(e)
+    st.caption('다음 거래일 시가 진입, 같은 봉 손절·익절 동시 도달 시 손절 우선. MDD는 청산 기준, 누적은 종목별 전액 재투자 가정. SEC·뉴스·유동성 체결 미반영. 현재 상장 종목 선택에 따른 생존편향 및 반복 설정에 따른 과최적화 가능. ATR은 고정 손절 대신 적용.')
 
 @st.cache_data(ttl=120,show_spinner=False)
 def intraday(symbol, interval, session):
@@ -312,7 +380,7 @@ if st.button('SEC 연결 테스트'):
             d=query_filings('AAPL',key,(datetime.now(timezone.utc).date()-pd.Timedelta(days=90)).isoformat(),key_id=hashlib.sha256(key.encode()).hexdigest())
             st.success(f"SEC API 연결 성공: {len(d['filings'])}건 응답")
         except Exception as e: st.error(str(e))
-if st.button('🔍 V8.0 매집 종목 검색'):
+if st.button('🔍 V8.1 매집 종목 검색'):
     st.session_state.pop('report',None)
     for k in list(st.session_state):
         if k.startswith('news_') and k.endswith('_data'): del st.session_state[k]
@@ -376,6 +444,9 @@ if 'report' in st.session_state:
     order=st.radio('정렬 기준',['매집 점수','뉴스 통합 점수'],horizontal=True)
     if order=='뉴스 통합 점수':
         results=sorted(results,key=lambda a:(combined(a) is not None,combined(a) or 0,a['매집점수']),reverse=True)
+    with st.expander('여러 종목 백테스트 (최대 10개)'):
+        choices=st.multiselect('검증 종목',[a['티커'] for a in results],max_selections=10)
+        if choices: bt_panel(choices,'multi_bt_'+ '_'.join(choices))
     export=[]
     for i,a in enumerate(results,1):
         sec=a['SEC']; risk=sec['위험점수']; cap=a['시가총액($)']
@@ -402,15 +473,8 @@ if 'report' in st.session_state:
             st.write('20일 박스 하단 / 상단($):',a['박스하단'],a['박스상단'])
             st.write('박스 폭(%):',a['박스폭(%)'],'ATR(14):',a['ATR'])
             st.write('최근 봉 윗꼬리(%):',a['윗꼬리비율(%)'])
-            with st.expander('과거 신호 검증 (1년, 단일 종목)'):
-                if st.button('백테스트 실행',key='bt_'+a['티커']):
-                    try:
-                        t=backtest(a['티커'])
-                        if t:
-                            df=pd.DataFrame(t); r=df['수익률(%)']; st.write('거래 수:',len(t),'승률(%):',round(100*(r>0).mean(),1),'평균 수익률(%):',round(r.mean(),2)); st.dataframe(df)
-                        else: st.info('조건 충족 사례 없음')
-                    except Exception: st.warning('백테스트 조회 실패')
-                st.caption('75점 이상 초기 후보, 다음 거래일 시가 진입·3번째 거래일 종가 청산, 왕복 비용 0.5% 가정. SEC·뉴스·손절 미반영, 생존편향 가능.')
+            with st.expander('과거 신호 검증 (V8.1)'):
+                bt_panel([a['티커']], 'bt_'+a['티커'])
             if a['관찰가'] is not None:
                 st.write('일봉 돌파 관찰가 / 무효화 가격 / 2R 목표($):',a['관찰가'],a['손절가'],a['목표가'])
             else: st.caption('가격 전략 보류: 과열·분산 또는 손절 폭 10% 초과 등')
@@ -469,5 +533,5 @@ if 'report' in st.session_state:
             st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
             st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'종합판단':verdict(a,combined(a)),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V8.0 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v80.csv','text/csv')
+    if export: st.download_button('📥 V8.1 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v81.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 및 ATR 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
