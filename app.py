@@ -10,12 +10,38 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V21.0 EASY', page_icon='📈', layout='centered')
-st.title('📈 미국 주식 매집 탐지 V21.0 EASY')
+st.set_page_config(page_title='Micro-cap V21.1 EASY', page_icon='📈', layout='centered')
+st.title('📈 미국 주식 매집 탐지 V21.1 EASY')
 st.caption('쉽게 보는 미국 소형주 매집 후보 · 실제 자동 주문 없음')
 page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🔔 자동 감시','🧭 상세 분석·모의투자'], horizontal=False, key='easy_page')
 advanced=st.checkbox('전문가 설정 및 지표 표시',value=False)
 st.info('종목 찾기 → 후보 확인 → 위험 확인 순서로 이용하세요. 점수는 상승 확률이 아닙니다.')
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_fx():
+    try:
+        g=yf.Ticker('USDKRW=X').history(period='5d', interval='5m', timeout=10)
+        c=g['Close'].dropna()
+        if not c.empty and np.isfinite(c.iloc[-1]) and c.iloc[-1]>0:
+            return float(c.iloc[-1]), str(c.index[-1])
+    except Exception:
+        pass
+    return None, None
+
+FX, FX_DATE = get_fx()
+if FX is None:
+    st.warning('환율 조회 실패 · 원화 환산을 위해 환율을 직접 입력할 수 있습니다.')
+    manual_fx=st.number_input('1달러당 원화 (0 = 환산 안 함)',min_value=0.0,value=0.0,step=1.0)
+    FX=manual_fx or None
+    FX_DATE='직접 입력'
+if FX:
+    st.caption(f'적용 환율: $1 = {FX:,.2f}원 · {FX_DATE} · 참고 환율, 증권사 환율과 다를 수 있음')
+
+def money(v, rate=None):
+    if v is None or not np.isfinite(v): return '미확인'
+    rate=FX if rate is None else rate
+    usd=f'${v:,.4f}'.rstrip('0').rstrip('.') if abs(v)<1 else f'${v:,.2f}'
+    return f'{v*rate:,.0f}원 ({usd})' if rate else usd
 
 KOREAN_NAMES={'PDYN':'팰러다인 AI','CAPR':'카프리코 테라퓨틱스','APRE':'아프레아 테라퓨틱스','BTAI':'바이오엑셀 테라퓨틱스','NNOX':'나녹스','ADGM':'아다지오 메디컬 홀딩스','ACNT':'어센트 인더스트리스'}
 @st.cache_data(ttl=3600,show_spinner=False)
@@ -414,7 +440,7 @@ def elite_panel():
                 if k in df.index and not df.empty and pd.notna(df.loc[k].iloc[0]): return float(df.loc[k].iloc[0])
             return None
         cash=val(b,['Cash And Cash Equivalents']); debt=val(b,['Total Debt']); ocf=val(cf,['Operating Cash Flow'])
-        st.write('현금($)',cash,'총부채($)',debt,'최근 분기 영업현금흐름($)',ocf)
+        st.write('현금',money(cash),'총부채',money(debt),'최근 분기 영업현금흐름',money(ocf))
         st.write('단순 현금 소진 기간(개월)',round(cash/(-ocf)*3,1) if cash is not None and ocf is not None and ocf<0 else '산정 불가')
         st.caption('최근 제공 분기 기준. 현금흐름과 현금의 기준일이 다를 수 있으며 자금조달·투자·부채 만기 미반영.')
         for k in ['재무상태','현금흐름','내부자','기관']:
@@ -429,12 +455,12 @@ def elite_panel():
         if side=='매도' and qty>held: st.warning('보유 수량 부족')
         else: ledger.append({'티커':symbol,'방향':side,'수량':qty,'가격':price,'현금변동':qty*price*(-1 if side=='매수' else 1),'시각':str(pd.Timestamp.now(tz='Asia/Seoul'))})
     if ledger:
-        df=pd.DataFrame(ledger); st.dataframe(df,hide_index=True); st.download_button('가상 거래 CSV',df.to_csv(index=False).encode('utf-8-sig'),'paper.csv')
+        df=pd.DataFrame(ledger); display=df.copy(); display['가격']=display['가격'].map(money); display['현금변동']=display['현금변동'].map(money); st.dataframe(display,hide_index=True); st.download_button('가상 거래 CSV',df.to_csv(index=False).encode('utf-8-sig'),'paper.csv')
         st.caption('세션 기록만 저장. 수수료·미실현 손익·자동 체결 미반영.')
     st.subheader('포지션 위험 계산')
-    capital=st.number_input('투입 가능 금액(원)',min_value=0,value=100000,step=10000); fx=st.number_input('적용 환율(원/$) 직접 입력',min_value=1.,value=1450.); risk=st.slider('허용 손실 비율(%)',.5,5.,1.,.5); entry=st.number_input('진입가($)',min_value=.0001,value=1.,format='%.4f'); stop=st.number_input('손절가($)',min_value=.0001,value=.95,format='%.4f')
+    capital=st.number_input('투입 가능 금액(원)',min_value=0,value=100000,step=10000); fx=st.number_input('적용 환율(원/$) 직접 입력',min_value=1.,value=float(FX or 1450.)); risk=st.slider('허용 손실 비율(%)',.5,5.,1.,.5); entry=st.number_input('진입가($)',min_value=.0001,value=1.,format='%.4f'); stop=st.number_input('손절가($)',min_value=.0001,value=.95,format='%.4f')
     if stop<entry:
-        n=int(min(capital/fx/entry,capital*risk/100/fx/(entry-stop))); st.write('최대 수량:',n,'예상 손실(원):',round(n*(entry-stop)*fx),'2R 목표($):',round(entry+2*(entry-stop),4)); st.caption('수수료·갭·슬리피지 제외. 환율은 직접 확인 필요.')
+        n=int(min(capital/fx/entry,capital*risk/100/fx/(entry-stop))); st.write('최대 수량:',n,'예상 손실(원):',round(n*(entry-stop)*fx),'2R 목표:',money(entry+2*(entry-stop),fx)); st.caption('수수료·갭·슬리피지 제외. 환율은 직접 확인 필요.')
     else: st.warning('손절가는 진입가보다 낮아야 합니다.')
 
 
@@ -446,7 +472,7 @@ if page=='🔔 자동 감시':
 
 
     # V9: session-scoped watch, no automatic orders.
-    st.subheader('🔔 자동 매집 감시 V21.0 EASY')
+    st.subheader('🔔 자동 매집 감시 V21.1 EASY')
     st.caption('앱이 열린 연결에서만 작동합니다. 일봉 점수는 장중 실시간 신호가 아닙니다. 감시 이력은 현재 세션에만 보관됩니다.')
     prior_report=st.session_state.get('report')
     if st.button('최근 검색 후보를 감시 목록에 추가'):
@@ -521,7 +547,7 @@ if page=='🔔 자동 감시':
     st.divider()
 
     # V10: bounded rotating universe scanner; separate from personal watch.
-    st.subheader('🌐 미국 소형주 순환 자동 검색 V21.0 EASY')
+    st.subheader('🌐 미국 소형주 순환 자동 검색 V21.1 EASY')
     st.caption('한 번에 일부 종목을 검사하고 다음 구간으로 이동합니다. 앱 연결 중에만 실행됩니다. 일봉은 최근 완료 거래일 기준으로 제한합니다.')
     rot_n=st.selectbox('회차별 검색 종목 수',[20,50,100,200,300],index=1,key='rot_n')
     rot_min=st.radio('순환 간격(분)',[5,15,30],index=1,horizontal=True,key='rot_min')
@@ -596,7 +622,10 @@ if page=='🔔 자동 감시':
         if rows:
             cols=['티커','회사명','매집점수','단계','주가($)','데이터날짜','시가총액($)','뉴스점수','SEC상태','희석신호','프리마켓등락률','프리마켓거래량']
             table=pd.DataFrame(rows)[cols]
-            st.dataframe(table,hide_index=True)
+            display=table.copy()
+            for col in ['주가($)','시가총액($)']:
+                display[col]=display[col].map(money)
+            st.dataframe(display.rename(columns={'주가($)':'주가','시가총액($)':'시가총액'}),hide_index=True)
             st.download_button('순환 후보 CSV',table.to_csv(index=False).encode('utf-8-sig'),'rotation.csv','text/csv')
         if st.session_state.get('rot_log'): st.write(st.session_state['rot_log'][-10:])
         st.caption('기본 필터: $0.10~20, 시총 3억 달러 이하(미확인 제외), 평균 거래대금 $10만 이상, 60점 이상. SEC 미검사는 안전 판정이 아닙니다. 프리마켓 거래량은 누적량이며 동시간대 상대거래량이 아닙니다.')
@@ -713,20 +742,24 @@ if 'report' in st.session_state:
         sec=a['SEC']; risk=sec['위험점수']; cap=a['시가총액($)']
         with st.container(border=True):
             st.subheader(f"{i}. {a['티커']} | {a['매집점수']}점")
+            st.caption(KOREAN_NAMES.get(a['티커'],'한글 회사명 미등록') + ' · ' + a['회사명'])
+            st.markdown(f"**조회 주가: {money(a['주가($)'])}**")
             if a['과열'] or a['분산의심'] or (risk is not None and risk>=60): st.error('🔴 진입 주의 · 위험 신호')
             elif a['초기매집'] and a['매집점수']>=75: st.info('🔵 초기 매집 관찰 · 매수 확정 아님')
             else: st.warning('🟡 매수 대기 · 추가 확인 필요')
             st.write('**희석 검증:**', '미확인 · 원문 확인 필요' if risk is None else f'키워드 위험 신호 {risk}점 · 원문 확인 필요')
             if a['관찰가'] is not None:
-                st.write(f"**관찰 가격 ${a['관찰가']} / 손절 기준 ${a['손절가']} / 목표 ${a['목표가']}**")
+                st.write('**매수 관찰가:** '+money(a['관찰가']))
+                st.write('**손절 기준:** '+money(a['손절가']))
+                st.write('**목표가:** '+money(a['목표가']))
                 st.caption('계산 예시이며 실제 주문 가격이 아닙니다.')
             st.write('**쉽게 보는 수급:**', '매수 우세 신호' if a['CMF']>.05 else '자금 유입 신호 약함 또는 혼재')
-            st.caption(a['회사명']); st.caption(KOREAN_NAMES.get(a['티커'],'한글 회사명 미등록')); st.caption('데이터 기준: '+a['데이터날짜'])
-            c1,c2=st.columns(2); c1.metric('주가($)',a['주가($)']); c2.metric('거래량 배율',a['RVOL'])
+            st.caption('데이터 기준: '+a['데이터날짜'])
+            st.write(f"거래량: 평소보다 {abs(a['RVOL']-1)*100:.0f}% {'많음' if a['RVOL']>=1 else '적음'}")
             st.progress(a['매집점수']/100)
             with st.expander('상세 분석 · 뉴스 · SEC · 백테스트', expanded=advanced):
                 st.progress(a['매집점수']/100); st.write('CMF:',a['CMF']); st.write('5일 등락률(%):',a['5일등락률(%)']); st.write('매집 근거:',a['분석근거'])
-                st.write('시가총액: '+(f'${cap:,.0f}' if cap is not None else '미확인'))
+                st.write('시가총액: '+money(cap))
                 st.metric('물량 분산 위험 신호 (휴리스틱)',a['분산점수'])
                 st.write('종합 판단:',verdict(a,combined(a)))
                 st.caption('분산 점수는 실제 매도 주체나 확률을 의미하지 않습니다.')
@@ -743,15 +776,15 @@ if 'report' in st.session_state:
                         st.caption('Yahoo 제공 값, 기준일 미확인. 회전율은 동일 주식 반복 거래 포함. SEC 원문과 대조 필요.')
                 if a['분산의심']: st.warning('물량 분산 의심')
                 st.write('유형:',a['단계'])
-                st.write('20일 박스 하단 / 상단($):',a['박스하단'],a['박스상단'])
+                st.write('20일 박스 하단 / 상단:',money(a['박스하단']),money(a['박스상단']))
                 st.write('박스 폭(%):',a['박스폭(%)'],'ATR(14):',a['ATR'])
                 st.write('최근 봉 윗꼬리(%):',a['윗꼬리비율(%)'])
                 st.markdown("---")
-                st.write('과거 신호 검증 (V21.0 EASY)')
+                st.write('과거 신호 검증 (V21.1 EASY)')
                 with st.container():
                     bt_panel([a['티커']], 'bt_'+a['티커'])
                 if a['관찰가'] is not None:
-                    st.write('일봉 돌파 관찰가 / 무효화 가격 / 2R 목표($):',a['관찰가'],a['손절가'],a['목표가'])
+                    st.write('일봉 돌파 관찰가 / 무효화 가격 / 2R 목표:',money(a['관찰가']),money(a['손절가']),money(a['목표가']))
                 else: st.caption('가격 전략 보류: 과열·분산 또는 손절 폭 10% 초과 등')
                 st.markdown("---")
                 st.write('장중 분석 (지연 가능)')
@@ -763,8 +796,8 @@ if 'report' in st.session_state:
                             intr=intraday(a['티커'],interval,session)
                             if intr:
                                 st.caption('한국시간 '+intr['한국시간'])
-                                st.metric('조회 주가($)',round(intr['주가'],4))
-                                st.metric('구간 VWAP($)',round(intr['VWAP'],4),f"{(intr['주가']/intr['VWAP']-1)*100:+.2f}%")
+                                st.write('**조회 주가:** '+money(intr['주가']))
+                                st.write('구간 VWAP:',money(intr['VWAP']),f"({(intr['주가']/intr['VWAP']-1)*100:+.2f}%)")
                                 st.write('구간 누적 거래량:',intr['구간거래량'])
                                 st.write('구간 등락률:',round(intr['구간등락률'],2),'%')
                                 st.write('직전 최대 10봉 대비 거래량 배율:',round(intr['거래량배율'],2) if intr['거래량배율'] is not None else '미확인')
@@ -814,5 +847,5 @@ if 'report' in st.session_state:
                 st.markdown('[SEC 기업 공시 전체 보기]('+sec['SEC주소']+')')
                 st.markdown('[SEC 티커로 직접 검색](https://www.sec.gov/edgar/search/#/q='+a['티커']+')')
         export.append({**{k:v for k,v in a.items() if k!='SEC'},'뉴스통합점수':combined(a),'종합판단':verdict(a,combined(a)),'희석위험점수':risk,'SEC상태':sec['상태'],'SEC키워드':', '.join(sec['키워드'])})
-    if export: st.download_button('📥 V21.0 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
+    if export: st.download_button('📥 V21.1 EASY 결과 다운로드',pd.DataFrame(export).to_csv(index=False).encode('utf-8-sig'),'microcap_v200.csv','text/csv')
 st.info('일봉 기반 참고 지표입니다. 장중 조회는 마지막 제공 정규장 봉 기준이며 실시간 보장 없음. 가격 전략은 5일 고저가 및 ATR 기반 예시로 체결·수익을 보장하지 않습니다. SEC는 최근 90일 공시 목록 최대 50건 조회이며 일부 본문 키워드만 검사하며, 실제 희석 가능 물량을 확정하지 않습니다. 미확인 또는 0점은 안전을 의미하지 않습니다.')
