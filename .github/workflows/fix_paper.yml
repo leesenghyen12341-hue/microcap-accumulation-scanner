@@ -1,0 +1,215 @@
+name: V39 Background Paper Trading Upgrade
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Upgrade paper trading
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          p = Path("worker_v28.py")
+          w = p.read_text(encoding="utf-8")
+
+          marker = '    if st["session"] != "정규장":'
+          guard = '''    if not db("GET", row_id="paper_control"):
+                  return "자동 모의매매 시작 대기"
+              control = db("GET", row_id="paper_control")
+              if not control[0]["payload"].get("enabled", False):
+                  return "자동 모의매매 중지"
+
+          '''
+
+          if 'row_id="paper_control"' not in w:
+              assert marker in w
+              assert 'def db(method, payload=None):' in w
+              w = w.replace(
+                  'def db(method, payload=None):',
+                  'def db(method, payload=None, row_id=ID):'
+              )
+              w = w.replace(
+                  '"id": "eq." + ID',
+                  '"id": "eq." + row_id'
+              )
+              w = w.replace(marker, guard + marker, 1)
+
+          a = Path("app.py")
+          s = a.read_text(encoding="utf-8")
+
+          panel = '''def auto_paper_panel():
+              st.header("🤖 서버 자동 모의매매")
+              st.caption("가상 투자금 10만원 · 실제 주문 없음")
+              cfg = storage_config()
+              if not cfg:
+                  st.error("Supabase 설정을 확인하세요.")
+                  return
+
+              url, key = cfg
+              headers = {
+                  "apikey": key,
+                  "Content-Type": "application/json",
+                  "Prefer": "resolution=merge-duplicates,return=minimal"
+              }
+              if not key.startswith("sb_secret_"):
+                  headers["Authorization"] = "Bearer " + key
+              endpoint = url + "/rest/v1/scanner_state"
+
+              def read(row_id):
+                  r = requests.get(
+                      endpoint, headers=headers,
+                      params={"id": "eq." + row_id},
+                      timeout=15
+                  )
+                  r.raise_for_status()
+                  rows = r.json()
+                  return rows[0]["payload"] if rows else {}
+
+              try:
+                  control = read("paper_control")
+                  state = read("server_v25")
+              except Exception as e:
+                  st.error("서버 연결 실패: " + str(e))
+                  return
+
+              active = bool(control.get("enabled", False))
+
+              if st.button(
+                  "■ 자동 모의매매 중지" if active
+                  else "▶ 자동 모의매매 시작",
+                  type="primary",
+                  use_container_width=True
+              ):
+                  try:
+                      r = requests.post(
+                          endpoint, headers=headers,
+                          params={"on_conflict": "id"},
+                          json={
+                              "id": "paper_control",
+                              "payload": {"enabled": not active}
+                          },
+                          timeout=15
+                      )
+                      r.raise_for_status()
+                      st.rerun()
+                  except Exception as e:
+                      st.error("설정 저장 실패: " + str(e))
+
+              if active:
+                  st.success("서버 자동 모의매매 활성화")
+                  st.caption("앱과 휴대폰을 꺼도 서버에서 실행됩니다.")
+              else:
+                  st.info("신규 매수 중지 · 기존 보유 종목 관리 유지")
+
+              stamp = state.get("heartbeat")
+              if stamp:
+                  t = pd.Timestamp(stamp)
+                  age = (pd.Timestamp.now(tz="UTC") - t).total_seconds()/60
+                  st.write("최근 서버 실행:", str(t.tz_convert("Asia/Seoul")))
+                  if age > 20:
+                      st.warning("서버 실행 후 20분 이상 경과")
+              else:
+                  st.warning("아직 서버 실행 기록이 없습니다.")
+
+              st.write("거래시간:", state.get("session", "미확인"))
+
+              cash = float(state.get("cash", 100000))
+              positions = state.get("positions", {})
+              marks = state.get("marks", {})
+              logs = state.get("log", [])
+              total = cash
+              known = True
+              holdings = []
+
+              for sym, pos in positions.items():
+                  mark = marks.get(sym)
+                  value = None
+                  if mark and len(mark) >= 3 and mark[0] and mark[2]:
+                      value = mark[0]*.997*mark[2]*pos["qty"]*.9975
+                      total += value
+                  else:
+                      known = False
+                  holdings.append({
+                      "종목": sym,
+                      "수량": pos["qty"],
+                      "매수가($)": pos["entry"],
+                      "손절가($)": pos["stop"],
+                      "목표가($)": pos["target"],
+                      "평가손익(원)": round(value-pos["cost"]) if value is not None else None
+                  })
+
+              st.metric(
+                  "총 평가금액",
+                  f"{total:,.0f}원" if known else "미확인",
+                  f"{(total/100000-1)*100:+.2f}%" if known else None
+              )
+
+              closed = [
+                  x.get("실현손익(원)") or 0
+                  for x in logs
+                  if x.get("구분") == "가상 매도"
+              ]
+
+              st.write(f"남은 현금: {cash:,.0f}원")
+              st.write(f"보유 종목: {len(positions)}개")
+              st.write(f"실현 손익: {sum(closed):+,.0f}원")
+              st.write(f"청산 거래: {len(closed)}건")
+
+              if closed:
+                  st.write(f"승률: {100*sum(x>0 for x in closed)/len(closed):.1f}%")
+              else:
+                  st.write("승률: 아직 청산 거래 없음")
+
+              st.write("전체 검색 대상:", state.get("universe_size", "미확인"))
+              st.write("검색 위치:", state.get("cursor", 0))
+
+              if st.button("🔄 최신 내역 새로고침"):
+                  st.rerun()
+
+              tab = st.radio(
+                  "내역 보기",
+                  ["최근 검사", "보유 종목", "거래 기록"],
+                  horizontal=True
+              )
+
+              if tab == "최근 검사":
+                  st.dataframe(pd.DataFrame(state.get("checks", [])), hide_index=True)
+              elif tab == "보유 종목":
+                  st.dataframe(pd.DataFrame(holdings), hide_index=True)
+              else:
+                  st.dataframe(pd.DataFrame(logs[::-1]), hide_index=True)
+
+              st.caption("서버 실행 간격은 지연될 수 있습니다. 신규 매수는 기존 서버 전략에 따라 정규장에서만 실행됩니다.")
+
+          '''
+
+          start = s.index("def auto_paper_panel():")
+          end = s.index("def storage_config():", start)
+          s = s[:start] + panel + "\n" + s[end:]
+
+          compile(w, "worker_v28.py", "exec")
+          compile(s, "app.py", "exec")
+
+          p.write_text(w, encoding="utf-8")
+          a.write_text(s, encoding="utf-8")
+          print("Upgrade completed")
+          PY
+
+      - name: Save changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app.py worker_v28.py
+          if ! git diff --cached --quiet; then
+            git commit -m "V39 background paper trading"
+            git push
+          fi
