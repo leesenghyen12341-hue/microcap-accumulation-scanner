@@ -20,7 +20,7 @@ TZ = "America/New_York"
 def now_utc():
     return pd.Timestamp.now(tz="UTC")
 
-def db(method, payload=None):
+def db(method, payload=None, row_id=ID):
     key = os.environ["SUPABASE_KEY"]
     url = os.environ["SUPABASE_URL"].rstrip("/")
     headers = {
@@ -35,7 +35,7 @@ def db(method, payload=None):
         method,
         url + "/rest/v1/scanner_state",
         headers=headers,
-        params={"id": "eq." + ID}
+        params={"id": "eq." + row_id}
         if method == "GET"
         else {"on_conflict": "id"},
         json=payload,
@@ -377,6 +377,12 @@ def trade(st, s, sig, a, rate):
         del st["positions"][s]
         st["seen"][s] = stamp
         return "가상 매도"
+
+    if not db("GET", row_id="paper_control"):
+        return "자동 모의매매 시작 대기"
+    control = db("GET", row_id="paper_control")
+    if not control[0]["payload"].get("enabled", False):
+        return "자동 모의매매 중지"
 
     if st["session"] != "정규장":
         return "정규장 신규 매수 대기"

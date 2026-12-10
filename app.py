@@ -558,120 +558,148 @@ def paper_step(state, symbol, signal, candidate, rate):
     return '조건 충족 · 가상 매수'
 
 def auto_paper_panel():
-    st.header('🤖 자동 모의투자')
-    st.caption('가상 투자금 10만원 · 실제 주문 없음 · SEC 미확인 후보도 실험에 포함')
-    state=st.session_state.setdefault('v22_paper',{'cash':100000.,'positions':{},'log':[],'seen':{}})
-    if 'v251_loaded' not in st.session_state:
+    st.header("🤖 서버 자동 모의매매")
+    st.caption("가상 투자금 10만원 · 실제 주문 없음")
+    cfg = storage_config()
+    if not cfg:
+        st.error("Supabase 설정을 확인하세요.")
+        return
+
+    url, key = cfg
+    headers = {
+        "apikey": key,
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates,return=minimal"
+    }
+    if not key.startswith("sb_secret_"):
+        headers["Authorization"] = "Bearer " + key
+    endpoint = url + "/rest/v1/scanner_state"
+
+    def read(row_id):
+        r = requests.get(
+            endpoint, headers=headers,
+            params={"id": "eq." + row_id},
+            timeout=15
+        )
+        r.raise_for_status()
+        rows = r.json()
+        return rows[0]["payload"] if rows else {}
+
+    try:
+        control = read("paper_control")
+        state = read("server_v25")
+    except Exception as e:
+        st.error("서버 연결 실패: " + str(e))
+        return
+
+    active = bool(control.get("enabled", False))
+
+    if st.button(
+        "■ 자동 모의매매 중지" if active
+        else "▶ 자동 모의매매 시작",
+        type="primary",
+        use_container_width=True
+    ):
         try:
-            if storage_config():
-                rows=cloud_state('GET')
-                if rows: state=rows[0]['payload']; st.session_state['v22_paper']=state
-            st.session_state['v251_loaded']=True
-        except Exception: st.warning('자동 복구 실패 · 자동 저장 중지')
-    report=st.session_state.get('report'); candidates={a['티커']:a for a in report[3]} if report else {}
-    sessions=['프리마켓','정규장','애프터마켓']
-    scan_n=300
-    scope='전체 시장'
-    low=0.0
-    high=0.0
-    batch_live=30
-    auto=st.session_state.get('v37_auto_running',False)
-    if st.button('■ 자동 모의매매 중지' if auto else '▶ 자동 모의매매 시작',type='primary',use_container_width=True,key='v37_toggle'):
-        st.session_state['v37_auto_running']=not auto
+            r = requests.post(
+                endpoint, headers=headers,
+                params={"on_conflict": "id"},
+                json={
+                    "id": "paper_control",
+                    "payload": {"enabled": not active}
+                },
+                timeout=15
+            )
+            r.raise_for_status()
+            st.rerun()
+        except Exception as e:
+            st.error("설정 저장 실패: " + str(e))
+
+    if active:
+        st.success("서버 자동 모의매매 활성화")
+        st.caption("앱과 휴대폰을 꺼도 서버에서 실행됩니다.")
+    else:
+        st.info("신규 매수 중지 · 기존 보유 종목 관리 유지")
+
+    stamp = state.get("heartbeat")
+    if stamp:
+        t = pd.Timestamp(stamp)
+        age = (pd.Timestamp.now(tz="UTC") - t).total_seconds()/60
+        st.write("최근 서버 실행:", str(t.tz_convert("Asia/Seoul")))
+        if age > 20:
+            st.warning("서버 실행 후 20분 이상 경과")
+    else:
+        st.warning("아직 서버 실행 기록이 없습니다.")
+
+    st.write("거래시간:", state.get("session", "미확인"))
+
+    cash = float(state.get("cash", 100000))
+    positions = state.get("positions", {})
+    marks = state.get("marks", {})
+    logs = state.get("log", [])
+    total = cash
+    known = True
+    holdings = []
+
+    for sym, pos in positions.items():
+        mark = marks.get(sym)
+        value = None
+        if mark and len(mark) >= 3 and mark[0] and mark[2]:
+            value = mark[0]*.997*mark[2]*pos["qty"]*.9975
+            total += value
+        else:
+            known = False
+        holdings.append({
+            "종목": sym,
+            "수량": pos["qty"],
+            "매수가($)": pos["entry"],
+            "손절가($)": pos["stop"],
+            "목표가($)": pos["target"],
+            "평가손익(원)": round(value-pos["cost"]) if value is not None else None
+        })
+
+    st.metric(
+        "총 평가금액",
+        f"{total:,.0f}원" if known else "미확인",
+        f"{(total/100000-1)*100:+.2f}%" if known else None
+    )
+
+    closed = [
+        x.get("실현손익(원)") or 0
+        for x in logs
+        if x.get("구분") == "가상 매도"
+    ]
+
+    st.write(f"남은 현금: {cash:,.0f}원")
+    st.write(f"보유 종목: {len(positions)}개")
+    st.write(f"실현 손익: {sum(closed):+,.0f}원")
+    st.write(f"청산 거래: {len(closed)}건")
+
+    if closed:
+        st.write(f"승률: {100*sum(x>0 for x in closed)/len(closed):.1f}%")
+    else:
+        st.write("승률: 아직 청산 거래 없음")
+
+    st.write("전체 검색 대상:", state.get("universe_size", "미확인"))
+    st.write("검색 위치:", state.get("cursor", 0))
+
+    if st.button("🔄 최신 내역 새로고침"):
         st.rerun()
-    if auto: st.success('자동 모의매매 작동 중 · 10분마다 검사')
-    else: st.info('자동 모의매매 대기 중')
-    st.caption('전체 시장 자동 검색 · 앱 연결 및 해당 화면 유지 중에만 실행 · 독립 서버와 별도 계좌')
-    @st.fragment(run_every=600 if auto else None)
-    def panel():
-        if auto:
-            config=(scope,low,high)
-            if st.session_state.get('v36_config')!=config:
-                st.session_state['v251_pool']={}; state['scan_cursor']=0; st.session_state['v36_config']=config
-            pool=st.session_state.setdefault('v251_pool',{})
-            try:
-                u=universe().sort_values('symbol').reset_index(drop=True); cursor=state.get('scan_cursor',0)%len(u); batch=u.iloc[cursor:cursor+scan_n]; now=pd.Timestamp.now(tz='America/New_York')
-                parts=[]
-                for j in range(0,len(batch),50):
-                    parts.append(prices(tuple(batch.symbol.iloc[j:j+50])))
-                data=pd.concat(parts,axis=1)
-                state['v36_total']=len(u)
-                for sym in batch.symbol:
-                    try:
-                        g=data[sym] if isinstance(data.columns,pd.MultiIndex) else data
-                        a=analyze(g[g.index.date<now.date()]); pool.pop(sym,None)
-                        if a and a['주가($)']>=low and (not high or a['주가($)']<=high) and a['평균거래대금($)']>=100000 and a['매집점수']>=60:
-                            cap=market_cap(sym) if scope=='소형주' else None
-                            if scope=='전체 시장' or (cap and cap<=300e6): pool[sym]=dict(a,티커=sym,회사명=str(batch.loc[batch.symbol==sym,'name'].iloc[0]),scan_at=time.time())
-                    except Exception: continue
-                state['scan_cursor']=(cursor+len(batch))%len(u)
-                st.caption(f'자동 검색 {cursor+1}~{cursor+len(batch)} / {len(u)}')
-            except Exception: st.warning('자동 검색 실패 · 기존 후보 사용')
-            pool={k:v for k,v in pool.items() if time.time()-v['scan_at']<86400}
-            pool=dict(sorted(pool.items(),key=lambda kv:kv[1]['매집점수'],reverse=True)[:500]); st.session_state['v251_pool']=pool
-            candidates.clear(); candidates.update(pool)
-            current=st.session_state.get('report')
-            if current and scope=='전체 시장': candidates.update({a['티커']:a for a in current[3] if a['주가($)']>=low and (not high or a['주가($)']<=high)})
-            ranked=sorted(candidates,key=lambda k:(not candidates[k].get('과열',False) and not candidates[k].get('분산의심',False),candidates[k]['매집점수']),reverse=True)[:100]
-            held=list(state['positions']); priority=[k for k in ranked[:20] if k not in held]; rest=[k for k in ranked[20:] if k not in held]
-            def rotate(items,key,n):
-                if not items or n<=0: return []
-                start=int(state.get(key,0))%len(items); n=min(n,len(items)); state[key]=(start+n)%len(items)
-                return (items+items)[start:start+n]
-            first=rotate(priority,'v35_priority_cursor',min(20,batch_live-1) if rest else batch_live)
-            second=rotate(rest,'v35_rest_cursor',batch_live-len(first))
-            symbols=list(dict.fromkeys(held+first+second))
-            state['v35_counts']={'후보':min(len(candidates),500),'정밀 감시':len(ranked),'이번 검사':len(symbols)}
-            now=pd.Timestamp.now(tz='America/New_York')
-            name_map={k:v.get('회사명',k) for k,v in candidates.items()}
-            state.setdefault('v35_names',{}).update({k:name_map.get(k,k) for k in symbols})
-            rows=[]; marks=state.setdefault('marks',{})
-            for sym in symbols:
-                if session_label(now)=='장외' or now.weekday()>=5:
-                    rows.append({'종목':sym,'판단 이유':'장외 시간 · 일봉 후보 갱신','조회가':'미확인'}); continue
-                try:
-                    g=live_bars(sym); sig=live_signal(g); reason=paper_step(state,sym,sig,candidates.get(sym),FX) if not sig or sig['session'] in sessions or sym in state['positions'] else '선택하지 않은 거래시간 · 대기'
-                    if not sig:
-                        reason='장외 시간 · 대기' if session_label(now)=='장외' or now.weekday()>=5 else '시세 없음' if g.empty else '거래량 또는 완료된 5분봉 부족'
-                    if sig: marks[sym]=(sig['price'],sig['time'],FX)
-                    rows.append({'종목':sym,'판단 이유':reason,'조회가':money(sig['price']) if sig else '미확인'})
-                except Exception: rows.append({'종목':sym,'판단 이유':'조회 또는 계산 실패'})
-            history=state.setdefault('v35_checks',{})
-            for row in rows: history[row['종목']]=dict(row,검사시각=str(now))
-            state['v35_checks']={k:v for k,v in history.items() if k in ranked or k in held}
-            state['checks']=rows; state['checked_at']=str(pd.Timestamp.now(tz='Asia/Seoul'))
-            if storage_config() and st.session_state.get('v251_loaded'):
-                try: cloud_state('POST',{'id':'paper','payload':state}); st.success('자동 저장 성공')
-                except Exception: st.warning('자동 저장 실패')
-        marks=state.get('marks',{}); holdings=[]; values=[]
-        for sym,pos in state['positions'].items():
-            mark=marks.get(sym); value=mark[0]*.997*mark[2]*pos['qty']*.9975 if mark and mark[2] else None
-            values.append(value)
-            holdings.append({'종목':sym,'수량':pos['qty'],'매수가':money(pos['entry']),'손절':money(pos['stop']),'목표':money(pos['target']),'평가손익':f"{value-pos['cost']:+,.0f}원" if value is not None else '미확인','가격 기준':mark[1] if mark else '미확인'})
-        total=state['cash']+sum(values) if all(v is not None for v in values) else None
-        closed=[x['실현손익(원)'] for x in state['log'] if x['구분']=='가상 매도']
-        st.metric('총 평가금액 (예상 청산 기준)',f'{total:,.0f}원' if total is not None else '미확인',f'{(total/100000-1)*100:+.2f}%' if total is not None else None)
-        st.write(f"남은 현금: {state['cash']:,.0f}원 · 보유 {len(holdings)}종목")
-        st.write(f'실현 손익: {sum(closed):+,.0f}원 · 청산 {len(closed)}건')
-        st.write(f'승률: {100*sum(x>0 for x in closed)/len(closed):.1f}%' if closed else '승률: 아직 청산 거래 없음')
-        if len(closed)<20: st.caption('표본 부족: 승률로 전략 성능을 판단하기 어렵습니다.')
-        if state.get('checked_at'): st.caption('최근 검사: '+state['checked_at'])
-        if state.get('v36_total'): st.caption(f"전체 시장 {state['v36_total']}종목 · 다음 검색 위치 {state.get('scan_cursor',0)+1}")
-        if state.get('v35_counts'): st.write(' · '.join(f'{k} {v}개' for k,v in state['v35_counts'].items()))
-        if state.get('checks'):
-            view=st.radio('검사 결과',['이번 검사','누적 감시 결과'],horizontal=True,key='v35_view')
-            rows=state['checks'] if view=='이번 검사' else list(state.get('v35_checks',{}).values())
-            df=pd.DataFrame(rows)
-            if not df.empty:
-                df['종목']=[company_label(k,state.get('v35_names',{}).get(k,k)) for k in df['종목']]
-                st.dataframe(df,hide_index=True)
-        elif state.get("checked_at"): st.info("검색 완료 · 조건에 맞는 후보 없음")
-        else: st.info("자동 모의매매 시작 버튼을 누르세요.")
-        if holdings: st.dataframe(pd.DataFrame(holdings),hide_index=True)
-        if state['log']:
-            df=pd.DataFrame(state['log']); st.dataframe(df,hide_index=True); st.download_button('가상 거래 기록 저장',df.to_csv(index=False).encode('utf-8-sig'),'v23_paper.csv',key='v22_csv')
-        st.caption('최근 조회 가격으로 평가하며 오래된 가격일 수 있습니다. 편도 슬리피지 0.3%, 비용 0.25% 가정. 일일 실현손실 2천원 도달 시 신규 매수 중지(미실현 손실 제외). 거래당 1천원은 목표 위험 예산이며 갭·지연으로 초과 가능. 실제 호가 및 봉 사이 체결 미반영.')
-    panel()
+
+    tab = st.radio(
+        "내역 보기",
+        ["최근 검사", "보유 종목", "거래 기록"],
+        horizontal=True
+    )
+
+    if tab == "최근 검사":
+        st.dataframe(pd.DataFrame(state.get("checks", [])), hide_index=True)
+    elif tab == "보유 종목":
+        st.dataframe(pd.DataFrame(holdings), hide_index=True)
+    else:
+        st.dataframe(pd.DataFrame(logs[::-1]), hide_index=True)
+
+    st.caption("서버 실행 간격은 지연될 수 있습니다. 신규 매수는 기존 서버 전략에 따라 정규장에서만 실행됩니다.")
 
 
 def storage_config():
