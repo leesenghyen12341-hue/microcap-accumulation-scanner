@@ -10,8 +10,8 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V29 EASY', page_icon='📈', layout='centered')
-st.title('📈 미국 주식 매집 탐지 V29 EASY')
+st.set_page_config(page_title='Micro-cap V34.1 EASY', page_icon='📈', layout='centered')
+st.title('📈 미국 주식 매집 탐지 V34.1 EASY')
 st.caption('쉽게 보는 미국 소형주 매집 후보 · 실제 자동 주문 없음')
 page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🚀 급등 전조','🔔 자동 감시','🧭 상세 분석·모의투자','🤖 자동 모의투자','⚡ 호재 찾기','🛡️ 희석 정밀 확인','💾 저장·서버 설정'], horizontal=False, key='easy_page')
 advanced=st.checkbox('전문가 설정 및 지표 표시',value=False)
@@ -62,6 +62,24 @@ def translate_ko(text):
         t=unescape(d['responseData']['translatedText'])
         return t if t and t!=text else None
     except Exception: return None
+
+# Display only: preserve original English names for news and server logic.
+KOREAN_NAMES.update({'TSLA':'테슬라','NVDA':'엔비디아','AAPL':'애플','MSFT':'마이크로소프트','AMZN':'아마존','GOOGL':'알파벳','META':'메타','AMD':'AMD','RBNE':'로빈 에너지','CRMN':'스카이라인 빌더스'})
+
+def company_label(symbol, english):
+    english = str(english or symbol or '').strip()
+    clean = re.sub(r'\s*[-–]\s*(?:common stock|ordinary shares|class [a-z].*|american depositary.*).*$', '', english, flags=re.I).strip()
+    korean = KOREAN_NAMES.get(symbol)
+    if not korean:
+        translated = translate_ko(clean)
+        korean = translated if translated and re.search('[가-힣]', translated) else '한글명 미확인'
+    return f'{korean} ({clean.lower()})'
+
+def company_table(df):
+    df = df.copy()
+    if '티커' in df.columns and '회사명' in df.columns:
+        df['회사명'] = [company_label(t,n) for t,n in zip(df['티커'],df['회사명'])]
+    return df
 
 def verdict(a, news):
     risk=a['SEC']['위험점수']; dist=a['분산점수']
@@ -423,7 +441,7 @@ def elite_panel():
     pool=st.session_state.get('rot_pool',{})
     if pool:
         ranked=sorted(pool.values(),key=lambda a:(a['초기매집'],a['매집점수']),reverse=True)[:20]
-        st.dataframe(pd.DataFrame([{k:a.get(k) for k in ['티커','회사명','매집점수','단계','SEC상태','데이터날짜']} for a in ranked]),hide_index=True)
+        st.dataframe(company_table(pd.DataFrame([{k:a.get(k) for k in ['티커','회사명','매집점수','단계','SEC상태','데이터날짜']} for a in ranked])),hide_index=True)
     symbol=st.text_input('심층 분석 티커',value='ACNT',key='elite_symbol').strip().upper()
     if st.button('차트·재무·수급 조회',key='elite_run'):
         if not re.fullmatch(r'[A-Z0-9.-]{1,12}',symbol): st.warning('티커 확인'); return
@@ -693,7 +711,7 @@ def extra_panel():
                 if not rows: st.info('서버 실행 기록 없음')
                 else:
                     s=rows[0]['payload']; st.write('최근 서버 실행:',s.get('heartbeat')); st.write('거래시간:',s.get('session', '미확인')); st.write('검색 위치:',s.get('cursor')); st.write('가상 현금:',s.get('cash'))
-                    st.dataframe(pd.DataFrame(list(s.get('candidates',{}).values())))
+                    st.dataframe(company_table(pd.DataFrame(list(s.get('candidates',{}).values()))))
                     st.dataframe(pd.DataFrame(s.get('checks',[])))
                     st.dataframe(pd.DataFrame(s.get('log',[])))
             except Exception: st.error('서버 기록 조회 실패')
@@ -722,7 +740,7 @@ if page=='🚀 급등 전조':
         if not candidates: st.info('서버 검색 결과 대기 중')
         for a in candidates:
             sig=a.get('급등전조') or {}; score=a.get('급등전조점수'); label=f'{score}점' if score is not None else '미검사'
-            with st.expander(f"{a.get('티커')} · {a.get('회사명','')} · {label}"):
+            with st.expander(f"{a.get('티커')} · {company_label(a.get('티커'),a.get('회사명'))} · {label}"):
                 st.write(a.get('단계','관찰'), '·', money(sig.get('price',a.get('주가($)'))))
                 st.caption('신호 시각: '+str(sig.get('time','없음')))
                 st.write(', '.join(sig.get('reasons',[])) or '장중 신호 미확인')
@@ -903,7 +921,7 @@ if page=='🔔 자동 감시':
         if rows:
             cols=['티커','회사명','매집점수','단계','주가($)','데이터날짜','시가총액($)','뉴스점수','SEC상태','희석신호','프리마켓등락률','프리마켓거래량']
             table=pd.DataFrame(rows)[cols]
-            display=table.copy()
+            display=company_table(table)
             for col in ['주가($)','시가총액($)']:
                 display[col]=display[col].map(money)
             st.dataframe(display.rename(columns={'주가($)':'주가','시가총액($)':'시가총액'}),hide_index=True)
@@ -1062,7 +1080,7 @@ if 'report' in st.session_state:
         sec=a['SEC']; risk=sec['위험점수']; cap=a['시가총액($)']
         with st.container(border=True):
             st.subheader(f"{i}. {a['티커']} | {a['매집점수']}점")
-            st.caption(KOREAN_NAMES.get(a['티커'],'한글 회사명 미등록') + ' · ' + a['회사명'])
+            st.caption(company_label(a['티커'],a['회사명']))
             st.markdown(f"**조회 주가: {money(a['주가($)'])}**")
             if a['과열'] or a['분산의심'] or (risk is not None and risk>=60): st.error('🔴 진입 주의 · 위험 신호')
             elif a['초기매집'] and a['매집점수']>=75: st.info('🔵 초기 매집 관찰 · 매수 확정 아님')
