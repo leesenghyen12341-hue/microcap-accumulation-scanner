@@ -10,8 +10,8 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='V37 US Market EASY', page_icon='📈', layout='centered')
-st.title('📈 미국 주식 매집 탐지 V37')
+st.set_page_config(page_title='V38 US Market EASY', page_icon='📈', layout='centered')
+st.title('📈 미국 주식 매집 탐지 V38')
 st.caption('미국 전체 시장 매집 후보 · 실제 자동 주문 없음')
 page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🚀 급등 전조','🔔 자동 감시','🧭 상세 분석·모의투자','🤖 자동 모의투자','⚡ 호재 찾기','🛡️ 희석 정밀 확인','💾 저장·서버 설정'], horizontal=False, key='easy_page')
 advanced=st.checkbox('전문가 설정 및 지표 표시',value=False)
@@ -982,20 +982,21 @@ if page=='🔔 자동 감시':
     st.divider()
     st.stop()
 
-st.subheader('종목 찾기')
-with st.expander('검색 조건 및 SEC 설정', expanded=True):
+st.subheader('🔍 매집 종목 찾기')
+price_band=st.selectbox('원화 주가 구간',['전체','직접 입력($)','100원 미만','100~500원','500~1,000원','1,000~3,000원','3,000~5,000원','5,000~10,000원','10,000원 이상'])
+kind=st.selectbox('매집 유형',['전체','초기 매집','장기 매집','조용한 매집','강력한 매집','급등 직전','돌파 초기','재매집','분산 의심'])
+st.caption('급등 직전은 박스권 상단 접근 신호이며 실제 급등을 보장하지 않습니다.')
+with st.expander('세부 검색 설정 (선택 사항)', expanded=False):
     st.subheader('⚙️ 검색 설정')
     mode=st.radio('검색 방식',['미국 시장 자동 검색','관심 종목 직접 입력'])
     if mode=='미국 시장 자동 검색':
-        count=st.selectbox('한 번에 검색할 종목 수',[50,100,200,300,500],index=2)
-        batch=st.number_input('검색 구간 번호',min_value=1,value=1,step=1)
+        count=st.selectbox('한 번에 검색할 종목 수',[50,100,200,300,500],index=3)
+        st.caption('검색할 때마다 다음 구간으로 자동 이동합니다.')
     else: manual=st.text_area('티커 입력','PDYN,CAPR,APRE,BTAI,NNOX')
     exchange=st.selectbox('거래소',['전체','NASDAQ','NYSE','NYSE American'])
     cap_band=st.selectbox('시가총액 구간 (달러)',['전체','5천만 미만','5천만~3억','3억~20억','20억~100억','100억 이상'],index=0)
-    price_band=st.selectbox('원화 주가 구간',['전체','직접 입력($)','100원 미만','100~500원','500~1,000원','1,000~3,000원','3,000~5,000원','5,000~10,000원','10,000원 이상'])
     float_band=st.selectbox('유통주식 수',['전체','100만 미만','100만~500만','500만~1,000만','1,000만~5,000만','5,000만 이상'])
     sector=st.selectbox('업종',['전체','Technology','Healthcare','Industrials','Energy','Financial Services','Consumer Cyclical','Consumer Defensive','Basic Materials','Communication Services','Utilities','Real Estate'])
-    kind=st.selectbox('매집 유형',['전체','초기 매집','장기 매집','조용한 매집','강력한 매집','급등 직전','돌파 초기','재매집','분산 의심'])
     days=st.selectbox('수급 확인 기간 (거래일)',['전체',3,5,10,20,60])
     min_rvol=st.selectbox('최소 상대 거래량',[0.,1.5,2.,3.,5.,10.])
     st.caption('기간은 해당 거래일 동안 OBV 증가 및 순자금 유입 여부를 검사합니다. 유형은 가격·거래량 기반 추정입니다.')
@@ -1003,7 +1004,7 @@ with st.expander('검색 조건 및 SEC 설정', expanded=True):
     lo=st.number_input('최소 주가($)',min_value=.01,value=.10)
     hi=st.number_input('최대 주가($)',min_value=.01,value=20.)
     turnover=st.number_input('최소 평균 일거래대금($)',min_value=0,value=100000,step=50000)
-    unknown_cap=st.checkbox('시가총액 미확인 종목 포함',value=False)
+    unknown_cap=st.checkbox('시가총액 미확인 종목 포함',value=True)
     early_only=st.checkbox('초기 매집 후보만 표시',value=False)
     exclude_hot=st.checkbox('급등 과열 종목 제외',value=True)
     exclude_dist=st.checkbox('분산 의심 종목 제외',value=kind!='분산 의심',key='v34_dist_'+kind)
@@ -1025,7 +1026,7 @@ with st.expander('검색 조건 및 SEC 설정', expanded=True):
                 d=query_filings('AAPL',key,(datetime.now(timezone.utc).date()-pd.Timedelta(days=90)).isoformat(),key_id=hashlib.sha256(key.encode()).hexdigest())
                 st.success(f"SEC API 연결 성공: {len(d['filings'])}건 응답")
             except Exception as e: st.error(str(e))
-if st.button('🔍 매집 후보 찾기', type='primary', use_container_width=True):
+if st.button('🔍 종목 찾기', type='primary', use_container_width=True):
     st.session_state.pop('report',None)
     for k in list(st.session_state):
         if k.startswith('news_') and k.endswith('_data'): del st.session_state[k]
@@ -1038,7 +1039,13 @@ if st.button('🔍 매집 후보 찾기', type='primary', use_container_width=Tr
     if use_sec and not key: st.warning('SEC 키 미등록: 시세 검색만 진행하며 희석 위험은 미확인입니다.'); use_sec=False
     try:
         if mode=='미국 시장 자동 검색':
-            u=universe(); u=u if exchange=='전체' else u[u.exchange==exchange]; u=u.iloc[(batch-1)*count:batch*count]; names=dict(zip(u.symbol,u.name))
+            u=universe(); u=u if exchange=='전체' else u[u.exchange==exchange]
+            cursor_key='v38_cursor_'+exchange
+            total=len(u)
+            offset=int(st.session_state.get(cursor_key,0)) % max(1,total)
+            u=u.iloc[offset:offset+count]; names=dict(zip(u.symbol,u.name))
+            st.session_state[cursor_key]=(offset+len(u)) % max(1,total)
+            st.session_state['v38_range']=f'전체 {total:,}개 중 {offset+1:,}~{offset+len(u):,}번째 검색 · 다음 검색은 다음 구간' if total else '종목 없음'
         else: names={s:s for s in re.split(r'[,\s]+',manual.upper()) if re.fullmatch(r'[A-Z0-9.-]+',s)}
     except Exception as e: st.error(f'종목 목록 실패: {e}'); st.stop()
     if mode!='미국 시장 자동 검색' and exchange!='전체':
@@ -1105,13 +1112,15 @@ if st.button('🔍 매집 후보 찾기', type='primary', use_container_width=Tr
     st.session_state['report']=(len(symbols),success,failed,results,diagnostics)
 if 'report' in st.session_state:
     attempted,success,failed,results,diagnostics=st.session_state['report']
-    st.metric('검색 시도',attempted); st.metric('조회 성공',success); st.metric('최종 매집 후보',len(results))
+    st.caption(st.session_state.get('v38_range','직접 입력 종목 검색') if mode=='미국 시장 자동 검색' else '직접 입력 종목 검색')
+    st.caption(f'{attempted}개 검색 · {success}개 조회 성공')
+    st.metric('발견한 매집 후보',len(results))
     with st.expander('검색 진단 결과'):
         st.write('주가 조회 실패:',', '.join(failed) or '없음')
         st.dataframe(pd.DataFrame(diagnostics))
     st.subheader('🏆 매집 후보 순위')
     if not results: st.warning('조건에 맞는 후보가 없습니다.')
-    st.caption('뉴스 통합 점수: 매집 80% + 제목 기반 뉴스 20%. 미조회 종목은 별도 표시. 뉴스 진위 및 종목 관련성은 원문 확인 필요.')
+    if advanced: st.caption('뉴스 통합 점수: 매집 80% + 제목 기반 뉴스 20%. 미조회 종목은 별도 표시. 뉴스 진위 및 종목 관련성은 원문 확인 필요.')
     if st.button('전체 후보 뉴스 조회 및 통합 순위'):
         with st.spinner('후보별 뉴스 수집 중...'):
             for a in results:
@@ -1131,6 +1140,7 @@ if 'report' in st.session_state:
         with st.container(border=True):
             st.subheader(f"{i}. {a['티커']} | {a['매집점수']}점")
             st.caption(company_label(a['티커'],a['회사명']))
+            st.write('매집 유형:',a.get('매집 유형',a['단계']))
             st.markdown(f"**조회 주가: {money(a['주가($)'])}**")
             if a['과열'] or a['분산의심'] or (risk is not None and risk>=60): st.error('🔴 진입 주의 · 위험 신호')
             elif a['초기매집'] and a['매집점수']>=75: st.info('🔵 초기 매집 관찰 · 매수 확정 아님')
