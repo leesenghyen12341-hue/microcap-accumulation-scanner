@@ -567,9 +567,10 @@ def auto_paper_panel():
         except Exception: st.warning('자동 복구 실패 · 자동 저장 중지')
     report=st.session_state.get('report'); candidates={a['티커']:a for a in report[3]} if report else {}
     sessions=st.multiselect('모의투자 거래시간',['프리마켓','정규장','애프터마켓'],default=['프리마켓','정규장','애프터마켓'])
-    auto= st.checkbox('5분마다 가상 매매 검사',key='v22_auto')
-    st.caption('매 검사 시 최대 100종목 순환 검색. 앱 연결 중에만 실행. 외부 저장소 설정 시 자동 저장·복구. 여러 세션 동시 실행 금지.')
-    @st.fragment(run_every=300 if auto else None)
+    batch_live=st.selectbox('회차별 정밀 검사 수',[5,10,20,30],index=1,key='v35_live')
+    auto= st.checkbox('10분마다 가상 매매 검사',key='v22_auto')
+    st.caption('일봉 100종목씩 순환 · 후보 최대 300개 · 정밀 감시 최대 100개 · 보유 우선. 앱 연결 중에만 실행. 독립 서버와 별도 계좌입니다.')
+    @st.fragment(run_every=600 if auto else None)
     def panel():
         run=st.button('지금 가상 매매 검사',key='v22_check')
         if run or auto:
@@ -582,21 +583,41 @@ def auto_paper_panel():
                         a=analyze(g[g.index.date<now.date()]); pool.pop(sym,None)
                         if a and .1<=a['주가($)']<=20 and a['평균거래대금($)']>=100000 and a['매집점수']>=60:
                             cap=market_cap(sym)
-                            if cap and cap<=300e6: pool[sym]=dict(a,티커=sym,scan_at=time.time())
+                            if cap and cap<=300e6: pool[sym]=dict(a,티커=sym,회사명=str(batch.loc[batch.symbol==sym,'name'].iloc[0]),scan_at=time.time())
                     except Exception: continue
                 state['scan_cursor']=(cursor+len(batch))%len(u)
                 st.caption(f'자동 검색 {cursor+1}~{cursor+len(batch)} / {len(u)}')
             except Exception: st.warning('자동 검색 실패 · 기존 후보 사용')
-            pool={k:v for k,v in pool.items() if time.time()-v['scan_at']<86400}; st.session_state['v251_pool']=pool
-            candidates.update(pool)
-            symbols=list(dict.fromkeys(list(state['positions'])+sorted(candidates,key=lambda k:candidates[k]['매집점수'],reverse=True)[:5]))
+            pool={k:v for k,v in pool.items() if time.time()-v['scan_at']<86400}
+            pool=dict(sorted(pool.items(),key=lambda kv:kv[1]['매집점수'],reverse=True)[:300]); st.session_state['v251_pool']=pool
+            candidates.clear(); candidates.update(pool)
+            current=st.session_state.get('report')
+            if current: candidates.update({a['티커']:a for a in current[3]})
+            ranked=sorted(candidates,key=lambda k:(not candidates[k].get('과열',False) and not candidates[k].get('분산의심',False),candidates[k]['매집점수']),reverse=True)[:100]
+            held=list(state['positions']); priority=[k for k in ranked[:20] if k not in held]; rest=[k for k in ranked[20:] if k not in held]
+            def rotate(items,key,n):
+                if not items or n<=0: return []
+                start=int(state.get(key,0))%len(items); n=min(n,len(items)); state[key]=(start+n)%len(items)
+                return (items+items)[start:start+n]
+            first=rotate(priority,'v35_priority_cursor',max(1,batch_live//2) if rest else batch_live)
+            second=rotate(rest,'v35_rest_cursor',batch_live-len(first))
+            symbols=list(dict.fromkeys(held+first+second))
+            state['v35_counts']={'후보':min(len(candidates),300),'정밀 감시':len(ranked),'이번 검사':len(symbols)}
+            now=pd.Timestamp.now(tz='America/New_York')
+            name_map={k:v.get('회사명',k) for k,v in candidates.items()}
+            state.setdefault('v35_names',{}).update({k:name_map.get(k,k) for k in symbols})
             rows=[]; marks=state.setdefault('marks',{})
             for sym in symbols:
                 try:
-                    sig=live_signal(live_bars(sym)); reason=paper_step(state,sym,sig,candidates.get(sym),FX) if not sig or sig['session'] in sessions or sym in state['positions'] else '선택하지 않은 거래시간 · 대기'
+                    g=live_bars(sym); sig=live_signal(g); reason=paper_step(state,sym,sig,candidates.get(sym),FX) if not sig or sig['session'] in sessions or sym in state['positions'] else '선택하지 않은 거래시간 · 대기'
+                    if not sig:
+                        reason='장외 시간 · 대기' if session_label(now)=='장외' or now.weekday()>=5 else '시세 없음' if g.empty else '거래량 또는 완료된 5분봉 부족'
                     if sig: marks[sym]=(sig['price'],sig['time'],FX)
                     rows.append({'종목':sym,'판단 이유':reason,'조회가':money(sig['price']) if sig else '미확인'})
                 except Exception: rows.append({'종목':sym,'판단 이유':'조회 또는 계산 실패'})
+            history=state.setdefault('v35_checks',{})
+            for row in rows: history[row['종목']]=dict(row,검사시각=str(now))
+            state['v35_checks']={k:v for k,v in history.items() if k in ranked or k in held}
             state['checks']=rows; state['checked_at']=str(pd.Timestamp.now(tz='Asia/Seoul'))
             if storage_config() and st.session_state.get('v251_loaded'):
                 try: cloud_state('POST',{'id':'paper','payload':state}); st.success('자동 저장 성공')
@@ -614,7 +635,14 @@ def auto_paper_panel():
         st.write(f'승률: {100*sum(x>0 for x in closed)/len(closed):.1f}%' if closed else '승률: 아직 청산 거래 없음')
         if len(closed)<20: st.caption('표본 부족: 승률로 전략 성능을 판단하기 어렵습니다.')
         if state.get('checked_at'): st.caption('최근 검사: '+state['checked_at'])
-        if state.get('checks'): st.dataframe(pd.DataFrame(state['checks']),hide_index=True)
+        if state.get('v35_counts'): st.write(' · '.join(f'{k} {v}개' for k,v in state['v35_counts'].items()))
+        if state.get('checks'):
+            view=st.radio('검사 결과',['이번 검사','누적 감시 결과'],horizontal=True,key='v35_view')
+            rows=state['checks'] if view=='이번 검사' else list(state.get('v35_checks',{}).values())
+            df=pd.DataFrame(rows)
+            if not df.empty:
+                df.insert(1,'회사명',[company_label(k,state.get('v35_names',{}).get(k,k)) for k in df['종목']])
+                st.dataframe(df,hide_index=True)
         elif state.get("checked_at"): st.info("검색 완료 · 조건에 맞는 후보 없음")
         else: st.info("지금 가상 매매 검사 버튼으로 자동 검색을 시작하세요.")
         if holdings: st.dataframe(pd.DataFrame(holdings),hide_index=True)
