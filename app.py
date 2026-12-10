@@ -10,8 +10,8 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='V36 US Market EASY', page_icon='📈', layout='centered')
-st.title('📈 미국 주식 매집 탐지 V36')
+st.set_page_config(page_title='V37 US Market EASY', page_icon='📈', layout='centered')
+st.title('📈 미국 주식 매집 탐지 V37')
 st.caption('미국 전체 시장 매집 후보 · 실제 자동 주문 없음')
 page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🚀 급등 전조','🔔 자동 감시','🧭 상세 분석·모의투자','🤖 자동 모의투자','⚡ 호재 찾기','🛡️ 희석 정밀 확인','💾 저장·서버 설정'], horizontal=False, key='easy_page')
 advanced=st.checkbox('전문가 설정 및 지표 표시',value=False)
@@ -569,18 +569,22 @@ def auto_paper_panel():
             st.session_state['v251_loaded']=True
         except Exception: st.warning('자동 복구 실패 · 자동 저장 중지')
     report=st.session_state.get('report'); candidates={a['티커']:a for a in report[3]} if report else {}
-    sessions=st.multiselect('모의투자 거래시간',['프리마켓','정규장','애프터마켓'],default=['프리마켓','정규장','애프터마켓'])
-    scan_n=st.selectbox('회차별 일봉 검색 수',[100,200,300,500],index=2,key='v36_scan_n')
-    scope=st.radio('자동 검색 범위',['전체 시장','소형주'],horizontal=True,key='v36_scope')
-    low=st.number_input('자동 검색 최소 주가($)',min_value=0.,value=0.,key='v36_low')
-    high=st.number_input('자동 검색 최대 주가($) · 0은 제한 없음',min_value=0.,value=0.,key='v36_high')
-    batch_live=st.selectbox('회차별 정밀 검사 수',[10,20,30,40],index=2,key='v36_live')
-    auto= st.checkbox('10분마다 가상 매매 검사',key='v22_auto')
-    st.caption('일봉 분할 순환 · 후보 최대 500개 · 정밀 감시 최대 100개 · 보유 우선. 앱 연결 중에만 실행. 독립 서버와 별도 계좌입니다.')
+    sessions=['프리마켓','정규장','애프터마켓']
+    scan_n=300
+    scope='전체 시장'
+    low=0.0
+    high=0.0
+    batch_live=30
+    auto=st.session_state.get('v37_auto_running',False)
+    if st.button('■ 자동 모의매매 중지' if auto else '▶ 자동 모의매매 시작',type='primary',use_container_width=True,key='v37_toggle'):
+        st.session_state['v37_auto_running']=not auto
+        st.rerun()
+    if auto: st.success('자동 모의매매 작동 중 · 10분마다 검사')
+    else: st.info('자동 모의매매 대기 중')
+    st.caption('전체 시장 자동 검색 · 앱 연결 및 해당 화면 유지 중에만 실행 · 독립 서버와 별도 계좌')
     @st.fragment(run_every=600 if auto else None)
     def panel():
-        run=st.button('지금 가상 매매 검사',key='v22_check')
-        if run or auto:
+        if auto:
             config=(scope,low,high)
             if st.session_state.get('v36_config')!=config:
                 st.session_state['v251_pool']={}; state['scan_cursor']=0; st.session_state['v36_config']=config
@@ -662,7 +666,7 @@ def auto_paper_panel():
                 df['종목']=[company_label(k,state.get('v35_names',{}).get(k,k)) for k in df['종목']]
                 st.dataframe(df,hide_index=True)
         elif state.get("checked_at"): st.info("검색 완료 · 조건에 맞는 후보 없음")
-        else: st.info("지금 가상 매매 검사 버튼으로 자동 검색을 시작하세요.")
+        else: st.info("자동 모의매매 시작 버튼을 누르세요.")
         if holdings: st.dataframe(pd.DataFrame(holdings),hide_index=True)
         if state['log']:
             df=pd.DataFrame(state['log']); st.dataframe(df,hide_index=True); st.download_button('가상 거래 기록 저장',df.to_csv(index=False).encode('utf-8-sig'),'v23_paper.csv',key='v22_csv')
