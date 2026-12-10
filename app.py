@@ -10,9 +10,9 @@ import hashlib
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 
-st.set_page_config(page_title='Micro-cap V34.1 EASY', page_icon='📈', layout='centered')
-st.title('📈 미국 주식 매집 탐지 V34.1 EASY')
-st.caption('쉽게 보는 미국 소형주 매집 후보 · 실제 자동 주문 없음')
+st.set_page_config(page_title='V36 US Market EASY', page_icon='📈', layout='centered')
+st.title('📈 미국 주식 매집 탐지 V36')
+st.caption('미국 전체 시장 매집 후보 · 실제 자동 주문 없음')
 page=st.radio('무엇을 할까요?', ['🔍 종목 찾기','🚀 급등 전조','🔔 자동 감시','🧭 상세 분석·모의투자','🤖 자동 모의투자','⚡ 호재 찾기','🛡️ 희석 정밀 확인','💾 저장·서버 설정'], horizontal=False, key='easy_page')
 advanced=st.checkbox('전문가 설정 및 지표 표시',value=False)
 st.info('종목 찾기 → 후보 확인 → 위험 확인 순서로 이용하세요. 점수는 상승 확률이 아닙니다.')
@@ -66,6 +66,8 @@ def translate_ko(text):
 # Display only: preserve original English names for news and server logic.
 KOREAN_NAMES.update({'TSLA':'테슬라','NVDA':'엔비디아','AAPL':'애플','MSFT':'마이크로소프트','AMZN':'아마존','GOOGL':'알파벳','META':'메타','AMD':'AMD','RBNE':'로빈 에너지','CRMN':'스카이라인 빌더스'})
 
+KOREAN_NAMES.update({'AFCG':'어드밴스드 플라워 캐피털','AAPG':'아센티지 파마','BFRG':'불프로그 AI','BOLD':'바운드리스 바이오','BRCB':'블랙록 커피 바','CGEN':'컴퓨젠','ADTN':'애드트랜 홀딩스','BDAI':'비드댄스 AI 시스템즈','CJMB':'캘런 JMB','BZFD':'버즈피드'})
+
 def company_label(symbol, english):
     english = str(english or symbol or '').strip()
     clean = re.sub(r'\s*[-–]\s*(?:common stock|ordinary shares|class [a-z].*|american depositary.*).*$', '', english, flags=re.I).strip()
@@ -73,7 +75,8 @@ def company_label(symbol, english):
     if not korean:
         translated = translate_ko(clean)
         korean = translated if translated and re.search('[가-힣]', translated) else '한글명 미확인'
-    return f'{korean} ({clean.lower()})'
+    korean = re.sub(r'\([^)]*\)', '', korean).strip()
+    return f'{korean} ({str(symbol).lower()})'
 
 def company_table(df):
     df = df.copy()
@@ -567,47 +570,61 @@ def auto_paper_panel():
         except Exception: st.warning('자동 복구 실패 · 자동 저장 중지')
     report=st.session_state.get('report'); candidates={a['티커']:a for a in report[3]} if report else {}
     sessions=st.multiselect('모의투자 거래시간',['프리마켓','정규장','애프터마켓'],default=['프리마켓','정규장','애프터마켓'])
-    batch_live=st.selectbox('회차별 정밀 검사 수',[5,10,20,30],index=1,key='v35_live')
+    scan_n=st.selectbox('회차별 일봉 검색 수',[100,200,300,500],index=2,key='v36_scan_n')
+    scope=st.radio('자동 검색 범위',['전체 시장','소형주'],horizontal=True,key='v36_scope')
+    low=st.number_input('자동 검색 최소 주가($)',min_value=0.,value=0.,key='v36_low')
+    high=st.number_input('자동 검색 최대 주가($) · 0은 제한 없음',min_value=0.,value=0.,key='v36_high')
+    batch_live=st.selectbox('회차별 정밀 검사 수',[10,20,30,40],index=2,key='v36_live')
     auto= st.checkbox('10분마다 가상 매매 검사',key='v22_auto')
-    st.caption('일봉 100종목씩 순환 · 후보 최대 300개 · 정밀 감시 최대 100개 · 보유 우선. 앱 연결 중에만 실행. 독립 서버와 별도 계좌입니다.')
+    st.caption('일봉 분할 순환 · 후보 최대 500개 · 정밀 감시 최대 100개 · 보유 우선. 앱 연결 중에만 실행. 독립 서버와 별도 계좌입니다.')
     @st.fragment(run_every=600 if auto else None)
     def panel():
         run=st.button('지금 가상 매매 검사',key='v22_check')
         if run or auto:
+            config=(scope,low,high)
+            if st.session_state.get('v36_config')!=config:
+                st.session_state['v251_pool']={}; state['scan_cursor']=0; st.session_state['v36_config']=config
             pool=st.session_state.setdefault('v251_pool',{})
             try:
-                u=universe(); cursor=state.get('scan_cursor',0)%len(u); batch=u.iloc[cursor:cursor+100]; data=prices(tuple(batch.symbol)); now=pd.Timestamp.now(tz='America/New_York')
+                u=universe().sort_values('symbol').reset_index(drop=True); cursor=state.get('scan_cursor',0)%len(u); batch=u.iloc[cursor:cursor+scan_n]; now=pd.Timestamp.now(tz='America/New_York')
+                parts=[]
+                for j in range(0,len(batch),50):
+                    parts.append(prices(tuple(batch.symbol.iloc[j:j+50])))
+                data=pd.concat(parts,axis=1)
+                state['v36_total']=len(u)
                 for sym in batch.symbol:
                     try:
                         g=data[sym] if isinstance(data.columns,pd.MultiIndex) else data
                         a=analyze(g[g.index.date<now.date()]); pool.pop(sym,None)
-                        if a and .1<=a['주가($)']<=20 and a['평균거래대금($)']>=100000 and a['매집점수']>=60:
-                            cap=market_cap(sym)
-                            if cap and cap<=300e6: pool[sym]=dict(a,티커=sym,회사명=str(batch.loc[batch.symbol==sym,'name'].iloc[0]),scan_at=time.time())
+                        if a and a['주가($)']>=low and (not high or a['주가($)']<=high) and a['평균거래대금($)']>=100000 and a['매집점수']>=60:
+                            cap=market_cap(sym) if scope=='소형주' else None
+                            if scope=='전체 시장' or (cap and cap<=300e6): pool[sym]=dict(a,티커=sym,회사명=str(batch.loc[batch.symbol==sym,'name'].iloc[0]),scan_at=time.time())
                     except Exception: continue
                 state['scan_cursor']=(cursor+len(batch))%len(u)
                 st.caption(f'자동 검색 {cursor+1}~{cursor+len(batch)} / {len(u)}')
             except Exception: st.warning('자동 검색 실패 · 기존 후보 사용')
             pool={k:v for k,v in pool.items() if time.time()-v['scan_at']<86400}
-            pool=dict(sorted(pool.items(),key=lambda kv:kv[1]['매집점수'],reverse=True)[:300]); st.session_state['v251_pool']=pool
+            pool=dict(sorted(pool.items(),key=lambda kv:kv[1]['매집점수'],reverse=True)[:500]); st.session_state['v251_pool']=pool
             candidates.clear(); candidates.update(pool)
             current=st.session_state.get('report')
-            if current: candidates.update({a['티커']:a for a in current[3]})
+            if current and scope=='전체 시장': candidates.update({a['티커']:a for a in current[3] if a['주가($)']>=low and (not high or a['주가($)']<=high)})
             ranked=sorted(candidates,key=lambda k:(not candidates[k].get('과열',False) and not candidates[k].get('분산의심',False),candidates[k]['매집점수']),reverse=True)[:100]
             held=list(state['positions']); priority=[k for k in ranked[:20] if k not in held]; rest=[k for k in ranked[20:] if k not in held]
             def rotate(items,key,n):
                 if not items or n<=0: return []
                 start=int(state.get(key,0))%len(items); n=min(n,len(items)); state[key]=(start+n)%len(items)
                 return (items+items)[start:start+n]
-            first=rotate(priority,'v35_priority_cursor',max(1,batch_live//2) if rest else batch_live)
+            first=rotate(priority,'v35_priority_cursor',min(20,batch_live-1) if rest else batch_live)
             second=rotate(rest,'v35_rest_cursor',batch_live-len(first))
             symbols=list(dict.fromkeys(held+first+second))
-            state['v35_counts']={'후보':min(len(candidates),300),'정밀 감시':len(ranked),'이번 검사':len(symbols)}
+            state['v35_counts']={'후보':min(len(candidates),500),'정밀 감시':len(ranked),'이번 검사':len(symbols)}
             now=pd.Timestamp.now(tz='America/New_York')
             name_map={k:v.get('회사명',k) for k,v in candidates.items()}
             state.setdefault('v35_names',{}).update({k:name_map.get(k,k) for k in symbols})
             rows=[]; marks=state.setdefault('marks',{})
             for sym in symbols:
+                if session_label(now)=='장외' or now.weekday()>=5:
+                    rows.append({'종목':sym,'판단 이유':'장외 시간 · 일봉 후보 갱신','조회가':'미확인'}); continue
                 try:
                     g=live_bars(sym); sig=live_signal(g); reason=paper_step(state,sym,sig,candidates.get(sym),FX) if not sig or sig['session'] in sessions or sym in state['positions'] else '선택하지 않은 거래시간 · 대기'
                     if not sig:
@@ -635,13 +652,14 @@ def auto_paper_panel():
         st.write(f'승률: {100*sum(x>0 for x in closed)/len(closed):.1f}%' if closed else '승률: 아직 청산 거래 없음')
         if len(closed)<20: st.caption('표본 부족: 승률로 전략 성능을 판단하기 어렵습니다.')
         if state.get('checked_at'): st.caption('최근 검사: '+state['checked_at'])
+        if state.get('v36_total'): st.caption(f"전체 시장 {state['v36_total']}종목 · 다음 검색 위치 {state.get('scan_cursor',0)+1}")
         if state.get('v35_counts'): st.write(' · '.join(f'{k} {v}개' for k,v in state['v35_counts'].items()))
         if state.get('checks'):
             view=st.radio('검사 결과',['이번 검사','누적 감시 결과'],horizontal=True,key='v35_view')
             rows=state['checks'] if view=='이번 검사' else list(state.get('v35_checks',{}).values())
             df=pd.DataFrame(rows)
             if not df.empty:
-                df.insert(1,'회사명',[company_label(k,state.get('v35_names',{}).get(k,k)) for k in df['종목']])
+                df['종목']=[company_label(k,state.get('v35_names',{}).get(k,k)) for k in df['종목']]
                 st.dataframe(df,hide_index=True)
         elif state.get("checked_at"): st.info("검색 완료 · 조건에 맞는 후보 없음")
         else: st.info("지금 가상 매매 검사 버튼으로 자동 검색을 시작하세요.")
@@ -965,12 +983,12 @@ with st.expander('검색 조건 및 SEC 설정', expanded=True):
     st.subheader('⚙️ 검색 설정')
     mode=st.radio('검색 방식',['미국 시장 자동 검색','관심 종목 직접 입력'])
     if mode=='미국 시장 자동 검색':
-        count=st.selectbox('한 번에 검색할 종목 수',[50,100,200,300],index=1)
+        count=st.selectbox('한 번에 검색할 종목 수',[50,100,200,300,500],index=2)
         batch=st.number_input('검색 구간 번호',min_value=1,value=1,step=1)
     else: manual=st.text_area('티커 입력','PDYN,CAPR,APRE,BTAI,NNOX')
     exchange=st.selectbox('거래소',['전체','NASDAQ','NYSE','NYSE American'])
     cap_band=st.selectbox('시가총액 구간 (달러)',['전체','5천만 미만','5천만~3억','3억~20억','20억~100억','100억 이상'],index=0)
-    price_band=st.selectbox('원화 주가 구간',['직접 입력($)','전체','100원 미만','100~500원','500~1,000원','1,000~3,000원','3,000~5,000원','5,000~10,000원','10,000원 이상'])
+    price_band=st.selectbox('원화 주가 구간',['전체','직접 입력($)','100원 미만','100~500원','500~1,000원','1,000~3,000원','3,000~5,000원','5,000~10,000원','10,000원 이상'])
     float_band=st.selectbox('유통주식 수',['전체','100만 미만','100만~500만','500만~1,000만','1,000만~5,000만','5,000만 이상'])
     sector=st.selectbox('업종',['전체','Technology','Healthcare','Industrials','Energy','Financial Services','Consumer Cyclical','Consumer Defensive','Basic Materials','Communication Services','Utilities','Real Estate'])
     kind=st.selectbox('매집 유형',['전체','초기 매집','장기 매집','조용한 매집','강력한 매집','급등 직전','돌파 초기','재매집','분산 의심'])
@@ -1021,7 +1039,7 @@ if st.button('🔍 매집 후보 찾기', type='primary', use_container_width=Tr
     except Exception as e: st.error(f'종목 목록 실패: {e}'); st.stop()
     if mode!='미국 시장 자동 검색' and exchange!='전체':
         u=universe(); allowed=set(u.loc[u.exchange==exchange,'symbol']); names={k:v for k,v in names.items() if k in allowed}
-    symbols=list(names)[:300]
+    symbols=list(names)[:500]
     if not symbols: st.warning('검색할 종목이 없습니다.'); st.stop()
     progress=st.progress(0); candidates=[]; failed=[]; success=0
     for start in range(0,len(symbols),20):
